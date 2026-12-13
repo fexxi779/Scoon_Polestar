@@ -37,6 +37,12 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out);
 void LogPick(Player const* p, BotSnapshot const& s, GuideView& out);
 void LogGaveUp(uint64 guid, uint32 quest);   // a log-mode quest given up (no mob for 3 min, nobody at the turn-in): 20 min off
 void QuestSpawnSearched(uint64 guid, float x, float y);
+// Scoon 2026-12-13: walks that go around mob camps. The guide's walker (bot worker) notes where it is walking (NoteWalk); the next
+// snapshot build (world thread, after FindQuestMobs) paths there, looks for idle hostile mobs whose aggro reach the path crosses (not
+// counting the ones at the walk's own spot: picking a lone target is FindQuestMobs' job) and, when there are some, tries a few side
+// waypoints 20-45 y off the camp. A clean one goes in out.det_*; none clean: the bot walks straight. Re-checked every 3 s at most.
+void NoteWalk(uint64 guid, uint32 map, float x, float y, float z);
+void PlanWalkDetour(Player const* p, GuideView& out);
 
 // Bot-logic side: a goal the follower did (trainer visit, hearth bind, flight) counts as done.
 void MarkGoalDone(uint64 guid, uint32 gen, uint16 step, uint8 goal);

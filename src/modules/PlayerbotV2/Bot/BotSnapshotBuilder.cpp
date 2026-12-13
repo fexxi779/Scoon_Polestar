@@ -6504,6 +6504,7 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
         ::Playerbot::Guide::BuildView(p, snap->guide);
         ::Playerbot::Guide::LogPick(p, *snap, snap->guide);          // Scoon 2026-12-13: the quest log drives
         ::Playerbot::Guide::FindQuestMobs(p, *snap, snap->guide);   // Scoon 2026-12-13: 200 y scan, then spawn points
+        ::Playerbot::Guide::PlanWalkDetour(p, snap->guide);         // Scoon 2026-12-13: guide walks go around mob camps
         GuideView const& guide_view = snap->guide;
         bool best_same_map_guide = false;   // the chosen same-map objective is one of the guide's focus quests
         // bot_ai is the build-target's pre-resolved bot logic (function parameter).
