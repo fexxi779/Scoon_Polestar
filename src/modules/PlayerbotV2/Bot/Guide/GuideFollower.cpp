@@ -146,6 +146,7 @@ std::unordered_map<uint64, Progress> g_prog;
 // The rewind below leaves them alone until then, so a give-up and a rewind don't take turns.
 std::unordered_map<uint64, std::unordered_map<uint32, uint32>> g_gaveup;
 std::unordered_map<uint64, uint32> g_rewind_at;   // last rewind check (game s)
+std::unordered_map<uint64, std::unordered_map<uint32, uint32>> g_no_rewind;   // bot -> quest -> no rewind to it until (game s), under g_mx
 void NoteGaveUp(uint64 guid, uint32 quest, uint32 now) { if (quest) g_gaveup[guid][quest] = now + 1200; }
 bool GaveUp(uint64 guid, uint32 quest, uint32 now)
 {
@@ -3101,6 +3102,14 @@ void BuildView(Player const* p, GuideView& out)
         {
             Step const& s = gd->steps[si];
             if (!FilterOk(p, s.only, race)) continue;
+            // Scoon 2026-12-13: a step whose conditions don't hold is skipped straight back over by the loop below: rewinding to it
+            // looped every 10 s (Wet: step 40 -> 29 for quest 97970, standing still for 40 minutes).
+            bool applies = true;
+            for (Cond const& cd : s.when)
+                if (!CondOk(p, cd, *gd, uint16(si))) { applies = false; break; }
+            for (auto const& [cd, to] : s.skipto)   // a step that jumps on (its skip condition holds) is not held either
+                if (CondOk(p, cd, *gd, uint16(si))) { applies = false; break; }
+            if (!applies) continue;
             uint32 hit = 0;
             for (Goal const& og : s.goals)
             {
@@ -3108,10 +3117,24 @@ void BuildView(Player const* p, GuideView& out)
                 QuestStatus const qs = p->GetQuestStatus(og.quest);
                 if (qs != QUEST_STATUS_INCOMPLETE && qs != QUEST_STATUS_COMPLETE) continue;
                 if (GoalDone(p, og, false) || GaveUp(guid, og.quest, now) || later(og.quest)) continue;
+                if (auto nr = g_no_rewind[guid].find(og.quest); nr != g_no_rewind[guid].end() && now < nr->second) continue;
                 hit = og.quest;
                 break;
             }
             if (!hit) continue;
+            // Loop guard: the same quest rewound again within 2 minutes means the guide can't hold that step (it walks straight back
+            // past it): the quest is left to the quest log (LogPick works open quests anyway) and not rewound to for 20 minutes.
+            static std::unordered_map<uint64, std::pair<uint32, uint32>> last_rewind;   // bot -> (quest, game s); under g_mx
+            auto& lr = last_rewind[guid];
+            if (lr.first == hit && now - lr.second < 120)
+            {
+                TC_LOG_INFO("playerbot.v2", "[guide] {} {}: rewinding to step {} for quest {} doesn't hold (it was skipped straight past): the quest "
+                            "log works on it, no rewind for 20 min", p->GetName(), gd->id, si + 1, hit);
+                g_no_rewind[guid][hit] = now + 1200;
+                lr = { 0, 0 };
+                break;
+            }
+            lr = { hit, now };
             TC_LOG_INFO("playerbot.v2", "[guide] {} rewinds {} from step {} to step {}: quest {} from there is still open", p->GetName(),
                         gd->id, pr.step + 1, si + 1, hit);
             SetStep(guid, pr, uint16(si));
