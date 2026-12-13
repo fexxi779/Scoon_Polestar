@@ -6515,6 +6515,7 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             auto us = [](auto a, auto b) { return uint32(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count()); };
             ::Playerbot::Guide::NotePerf(p, us(guide_t0, guide_t1), us(guide_t1, guide_t2), us(guide_t2, guide_t3));
         }
+        ::Playerbot::Guide::PlanWalkDetour(p, snap->guide);         // Scoon 2026-12-13: guide walks go around mob camps
         GuideView const& guide_view = snap->guide;
         bool best_same_map_guide = false;   // the chosen same-map objective is one of the guide's focus quests
         // bot_ai is the build-target's pre-resolved bot logic (function parameter).

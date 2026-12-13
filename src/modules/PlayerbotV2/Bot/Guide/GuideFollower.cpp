@@ -31,6 +31,8 @@
 #include "Cell.h"
 #include "Trainer.h"
 #include "Item.h"
+#include "PathGenerator.h"        // Scoon 2026-12-13: PlanWalkDetour
+#include "PlayerbotMovement.h"    // BotMovement::SehSafeCalculatePath
 #include "Services.h"
 #include "Fleet/OwnerRegistry.h"
 #include "Api/BotTradeShop.h"
@@ -1995,6 +1997,258 @@ void NotePerf(Player const* p, uint32 view_us, uint32 log_us, uint32 mobs_us)
     }
     TC_LOG_INFO("playerbot.v2", "[guide_perf] {} view {}us log {}us mobs {}us (worst of {} builds in the last minute: view {}us log {}us mobs {}us)",
                 p->GetName(), view_us, log_us, mobs_us, n, mv, ml, mm);
+}
+
+// Scoon 2026-12-13: walks that go around mob camps ([guide_path]). The bot pulled extra mobs walking to its target, a spawn point,
+// a vendor or a turn-in: the straight walk went through camps. NoteWalk (bot worker) hands over where the guide walks;
+// PlanWalkDetour (snapshot build, world thread: the grid and the navmesh are read here, as FindQuestMobs does) checks the path.
+namespace {
+
+struct WalkNote { uint32 map = 0; float x = 0.f, y = 0.f, z = 0.f; bool fresh = false; };
+struct DetState
+{
+    float dx = 0.f, dy = 0.f;                // the walk's spot this state is for
+    uint32 seen_ms = 0;                      // last build that saw a fresh NoteWalk (the walk still goes on)
+    uint32 eval_ms = 0;                      // last path check
+    bool has_det = false;
+    float wx = 0.f, wy = 0.f, wz = 0.f;      // the detour waypoint
+    uint32 det_since = 0;
+    uint8 det_count = 0;                     // detours taken on the way to this spot (at most kMaxDetours)
+    uint32 hazards = 0;                      // last check: mobs on the path (logged when it changes)
+};
+std::mutex g_walk_mx;
+std::unordered_map<uint64, WalkNote> g_walk_note;   // under g_walk_mx
+std::unordered_map<uint64, DetState> g_det;          // under g_walk_mx (world thread / build workers)
+
+constexpr float  kDetScanLen     = 120.f;   // path length checked from the bot (further on is checked when it gets nearer)
+constexpr float  kDetGridRadius  = 160.f;   // creatures looked at (covers the waypoint's path on too)
+constexpr float  kDetMargin      = 3.f;     // on top of the aggro reach: snapshot latency, a mob wandering a step
+constexpr uint32 kDetEvalMs      = 3000u;   // a walk's path is re-checked at most this often
+constexpr uint32 kDetTimeoutMs   = 25000u;  // a detour not reached in this time is dropped
+constexpr int    kDetMaxPaths    = 7;       // PathGenerator calls per check, the walk's own path included
+constexpr uint8  kMaxDetours     = 3;
+
+struct Hazard { float x, y, z, r; uint32 entry; };
+
+// An idle creature that would start a fight on `p` walking by: alive, hostile, aggressive, no victim, out of combat.
+bool WouldAggro(Player const* p, Creature const* c)
+{
+    if (!c->IsAlive() || !c->IsInWorld() || c->IsInCombat() || c->IsInEvadeMode() || c->GetVictim()) return false;
+    if (c->IsCritter() || c->IsCivilian() || c->IsImmuneToPC() || !c->HasReactState(REACT_AGGRESSIVE)) return false;
+    if (c->HasUnitFlag(UnitFlags(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_UNINTERACTIBLE))) return false;
+    if (!c->IsHostileTo(p)) return false;
+    return true;
+}
+
+float SegDist3d(float px, float py, float pz, G3D::Vector3 const& a, G3D::Vector3 const& b)
+{
+    float const vx = b.x - a.x, vy = b.y - a.y, vz = b.z - a.z;
+    float const l2 = vx * vx + vy * vy + vz * vz;
+    float t = l2 > 0.0001f ? ((px - a.x) * vx + (py - a.y) * vy + (pz - a.z) * vz) / l2 : 0.f;
+    t = std::clamp(t, 0.f, 1.f);
+    float const cx = a.x + vx * t - px, cy = a.y + vy * t - py, cz = a.z + vz * t - pz;
+    return std::sqrt(cx * cx + cy * cy + cz * cz);
+}
+
+// Mobs whose reach the first `max_len` yards of the path cross. first_* = where the first one is met (index in `hz`, the segment's
+// direction there). Returns the count; `hit` marks them.
+uint32 PathDanger(Movement::PointsArray const& pts, std::vector<Hazard> const& hz, float max_len, std::vector<uint8>& hit,
+                  int& first, float& dir_x, float& dir_y)
+{
+    hit.assign(hz.size(), 0);
+    first = -1;
+    uint32 n = 0;
+    float walked = 0.f;
+    for (size_t k = 1; k < pts.size() && walked < max_len; ++k)
+    {
+        G3D::Vector3 const& a = pts[k - 1];
+        G3D::Vector3 const& b = pts[k];
+        float const len = std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+        for (size_t h = 0; h < hz.size(); ++h)
+        {
+            if (hit[h]) continue;
+            if (SegDist3d(hz[h].x, hz[h].y, hz[h].z, a, b) > hz[h].r) continue;
+            hit[h] = 1; ++n;
+            if (first < 0 && len > 0.01f) { first = int(h); dir_x = (b.x - a.x) / len; dir_y = (b.y - a.y) / len; }
+        }
+        walked += len;
+    }
+    return n;
+}
+
+float PathLen(Movement::PointsArray const& pts)
+{
+    float l = 0.f;
+    for (size_t k = 1; k < pts.size(); ++k)
+        l += std::sqrt((pts[k].x - pts[k - 1].x) * (pts[k].x - pts[k - 1].x) + (pts[k].y - pts[k - 1].y) * (pts[k].y - pts[k - 1].y));
+    return l;
+}
+
+// A path that gets where it was asked to go (navmesh all the way, its end at the spot).
+bool PathOk(PathGenerator const& path, float x, float y)
+{
+    if (path.GetPathType() & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE | PATHFIND_SHORTCUT | PATHFIND_NOT_USING_PATH)) return false;
+    auto const& pts = path.GetPath();
+    if (pts.size() < 2) return false;
+    G3D::Vector3 const& e = pts.back();
+    return (e.x - x) * (e.x - x) + (e.y - y) * (e.y - y) < 4.f * 4.f;
+}
+
+} // namespace
+
+void NoteWalk(uint64 guid, uint32 map, float x, float y, float z)
+{
+    std::lock_guard<std::mutex> lk(g_walk_mx);
+    WalkNote& w = g_walk_note[guid];
+    w.map = map; w.x = x; w.y = y; w.z = z; w.fresh = true;
+}
+
+void PlanWalkDetour(Player const* p, GuideView& out)
+{
+    if (!p || !out.active) return;
+    uint64 const guid = p->GetGUID().GetCounter();
+    uint32 const now = GameTime::GetGameTimeMS();
+    WalkNote w;
+    DetState st;
+    {
+        std::lock_guard<std::mutex> lk(g_walk_mx);
+        auto it = g_walk_note.find(guid);
+        if (it == g_walk_note.end()) return;
+        w = it->second;
+        it->second.fresh = false;
+        st = g_det[guid];
+    }
+    auto publish = [&]()
+    {
+        if (st.has_det) { out.det_set = true; out.det_for_x = st.dx; out.det_for_y = st.dy; out.det_x = st.wx; out.det_y = st.wy; out.det_z = st.wz; }
+        std::lock_guard<std::mutex> lk(g_walk_mx);
+        g_det[guid] = st;
+    };
+    float const bx = p->GetPositionX(), by = p->GetPositionY(), bz = p->GetPositionZ();
+    // A new spot (8 y off the last): start over.
+    if ((st.dx - w.x) * (st.dx - w.x) + (st.dy - w.y) * (st.dy - w.y) > 8.f * 8.f)
+        st = DetState{ w.x, w.y };
+    if (w.fresh) st.seen_ms = now | 1u;
+    // No walk for 2 s, a fight, dead, another map, in a vehicle / on a taxi: no detour.
+    if (!st.seen_ms || now - st.seen_ms > 2000u || p->IsInCombat() || !p->IsAlive() || w.map != p->GetMapId() || p->IsInFlight()
+        || p->GetVehicle() || p->GetMap()->IsDungeon())
+    {
+        st.has_det = false;
+        publish();
+        return;
+    }
+    if (st.has_det)
+    {
+        float const dd = std::sqrt((st.wx - bx) * (st.wx - bx) + (st.wy - by) * (st.wy - by));
+        if (dd < 5.f)
+        {
+            TC_LOG_INFO("playerbot.v2", "[guide_path] {} detour point ({:.0f},{:.0f}) reached, on to ({:.0f},{:.0f})", p->GetName(), st.wx, st.wy, w.x, w.y);
+            st.has_det = false; st.eval_ms = 0;   // check the rest of the way from here
+        }
+        else if (now - st.det_since > kDetTimeoutMs)
+        {
+            TC_LOG_INFO("playerbot.v2", "[guide_path] {} detour point ({:.0f},{:.0f}) not reached in {} s: dropped, walking straight", p->GetName(), st.wx, st.wy, kDetTimeoutMs / 1000u);
+            st.has_det = false; st.det_count = kMaxDetours; st.eval_ms = now | 1u;
+        }
+        else { publish(); return; }
+    }
+    float const d = std::sqrt((w.x - bx) * (w.x - bx) + (w.y - by) * (w.y - by));
+    if (d < 25.f || d > 600.f || st.det_count >= kMaxDetours || (st.eval_ms && now - st.eval_ms < kDetEvalMs)) { publish(); return; }
+    st.eval_ms = now | 1u;
+
+    // The idle hostile mobs around, less the ones at the walk's own spot (it can't be reached without them: FindQuestMobs' job).
+    std::vector<Hazard> hz;
+    {
+        std::list<Creature*> found;
+        Trinity::AllWorldObjectsInRange chk(p, kDetGridRadius);
+        Trinity::CreatureListSearcher<Trinity::AllWorldObjectsInRange> searcher(p, found, chk);
+        Cell::VisitAllObjects(p, searcher, kDetGridRadius);
+        for (Creature const* c : found)
+        {
+            if (!WouldAggro(p, c)) continue;
+            // Creature::CanStartAttack: IsWithinDistInMap(who, GetAttackDistance(who)) - both combat reaches on top.
+            float const r = c->GetAttackDistance(p) + c->GetCombatReach() + p->GetCombatReach() + kDetMargin;
+            float const tx = c->GetPositionX() - w.x, ty = c->GetPositionY() - w.y, tz = c->GetPositionZ() - w.z;
+            if (tx * tx + ty * ty + tz * tz <= (r + 5.f) * (r + 5.f)) continue;
+            hz.push_back(Hazard{ c->GetPositionX(), c->GetPositionY(), c->GetPositionZ(), r, c->GetEntry() });
+        }
+    }
+    if (hz.empty()) { if (st.hazards) st.hazards = 0; publish(); return; }
+
+    int paths = 0;
+    std::vector<uint8> hit;
+    int first = -1;
+    float dir_x = 0.f, dir_y = 0.f;
+    float base_len = 0.f;
+    uint32 base_n = 0;
+    {
+        PathGenerator path(p);
+        ++paths;
+        if (!BotMovement::SehSafeCalculatePath(path, w.x, w.y, w.z) || (path.GetPathType() & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH)))
+        { publish(); return; }   // the walker's own path_fail handling deals with it
+        base_n = PathDanger(path.GetPath(), hz, kDetScanLen, hit, first, dir_x, dir_y);
+        base_len = PathLen(path.GetPath());
+    }
+    if (!base_n || first < 0)
+    {
+        if (st.hazards) TC_LOG_INFO("playerbot.v2", "[guide_path] {} path to ({:.0f},{:.0f}) clear now", p->GetName(), w.x, w.y);
+        st.hazards = 0;
+        publish();
+        return;
+    }
+    // The camp: the first mob met and the others on the path within 25 y of it.
+    Hazard const& f = hz[size_t(first)];
+    float cx = 0.f, cy = 0.f, cz = 0.f, cr = 0.f;
+    uint32 cn = 0;
+    for (size_t h = 0; h < hz.size(); ++h)
+        if (hit[h] && (hz[h].x - f.x) * (hz[h].x - f.x) + (hz[h].y - f.y) * (hz[h].y - f.y) <= 25.f * 25.f)
+        { cx += hz[h].x; cy += hz[h].y; cz += hz[h].z; ++cn; }
+    cx /= float(cn); cy /= float(cn); cz /= float(cn);
+    for (size_t h = 0; h < hz.size(); ++h)
+        if (hit[h] && (hz[h].x - f.x) * (hz[h].x - f.x) + (hz[h].y - f.y) * (hz[h].y - f.y) <= 25.f * 25.f)
+            cr = std::max(cr, std::sqrt((hz[h].x - cx) * (hz[h].x - cx) + (hz[h].y - cy) * (hz[h].y - cy)) + hz[h].r);
+
+    // Side waypoints: left / right of the camp, square to the path where it meets the camp; the near side first.
+    float const px = -dir_y, py = dir_x;
+    float const off1 = std::clamp(cr + 6.f, 20.f, 45.f), off2 = std::clamp(cr + 16.f, 20.f, 45.f);
+    float const near_sign = ((bx - cx) * px + (by - cy) * py) >= 0.f ? 1.f : -1.f;
+    float const offs[4] = { off1 * near_sign, -off1 * near_sign, off2 * near_sign, -off2 * near_sign };
+    Map* m = p->GetMap();
+    int checked = 0;
+    bool found_det = false;
+    std::vector<uint8> hit2;
+    for (int i = 0; i < 4 && paths < kDetMaxPaths && !found_det; ++i)
+    {
+        if (i >= 2 && off2 - off1 < 4.f) break;
+        float const wx = cx + px * offs[i], wy = cy + py * offs[i];
+        float const wz = m->GetHeight(p->GetPhaseShift(), wx, wy, std::max(cz, bz) + 10.f, true, 40.f);
+        if (wz <= INVALID_HEIGHT + 1.f) continue;
+        ++checked;
+        int f2 = -1; float d2x = 0.f, d2y = 0.f;
+        PathGenerator to_wp(p);
+        ++paths;
+        if (!BotMovement::SehSafeCalculatePath(to_wp, wx, wy, wz) || !PathOk(to_wp, wx, wy)) continue;
+        float const l1 = PathLen(to_wp.GetPath());
+        if (PathDanger(to_wp.GetPath(), hz, 1e9f, hit2, f2, d2x, d2y)) continue;
+        if (paths >= kDetMaxPaths) break;
+        PathGenerator on(p);
+        ++paths;
+        if (!BotMovement::SehSafeCalculatePathFrom(on, wx, wy, wz, w.x, w.y, w.z)
+            || (on.GetPathType() & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH)))
+            continue;
+        float const l2 = PathLen(on.GetPath());
+        if (base_len > 0.f && l1 + l2 > base_len * 1.8f + 40.f) continue;   // a long way round: not worth it
+        if (PathDanger(on.GetPath(), hz, std::max(0.f, kDetScanLen - l1), hit2, f2, d2x, d2y)) continue;
+        st.has_det = true; st.wx = wx; st.wy = wy; st.wz = wz; st.det_since = now | 1u; ++st.det_count;
+        found_det = true;
+        TC_LOG_INFO("playerbot.v2", "[guide_path] {} path to ({:.0f},{:.0f}) {:.0f} y crosses {} idle mob(s) (camp of {} at ({:.0f},{:.0f}) entry={}): detour via ({:.0f},{:.0f}), {:.0f} y instead of {:.0f} y, {} path(s)",
+                    p->GetName(), w.x, w.y, d, base_n, cn, cx, cy, f.entry, wx, wy, l1 + l2, base_len, paths);
+    }
+    if (!found_det && st.hazards != base_n)
+        TC_LOG_INFO("playerbot.v2", "[guide_path] {} path to ({:.0f},{:.0f}) {:.0f} y crosses {} idle mob(s) (camp of {} at ({:.0f},{:.0f}) entry={}): no clean detour ({} point(s), {} path(s)), walking straight",
+                    p->GetName(), w.x, w.y, d, base_n, cn, cx, cy, f.entry, checked, paths);
+    st.hazards = base_n;
+    publish();
 }
 
 bool IsQuestTargetObject(BotSnapshot const& s, uint32 go_entry)

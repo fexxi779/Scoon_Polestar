@@ -129,6 +129,20 @@ bool WalkTo(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit, uint32 
         }
         if (other_land) return false;   // no route there: the goal times out and the guide moves on
     }
+    // Scoon 2026-12-13: the walk went straight through mob camps on the way and pulled them. The snapshot build paths to the spot
+    // noted here and, when idle hostile mobs sit on that path, offers a side point clear of them (Guide::PlanWalkDetour): walk
+    // there first. The build drops the point once reached (5 y) or after 25 s; here it is only followed while it is 5 y+ off.
+    if (s.raw().guide.active && map == s.map_id())
+    {
+        ::Playerbot::Guide::NoteWalk(s.guid().GetCounter(), map, x, y, z);
+        GuideView const& gv = s.raw().guide;
+        if (gv.det_set && std::fabs(gv.det_for_x - x) < 8.f && std::fabs(gv.det_for_y - y) < 8.f && Dist2d(s, gv.det_x, gv.det_y) > 5.f)
+        {
+            emit.move_to(gv.det_x, gv.det_y, gv.det_z, /*run*/ true);
+            ai.set_last_rule_fired(tag);
+            return true;
+        }
+    }
     // Scoon 2026-12-02: a long walk on its own mount: mount up first (once per 10 s at most).
     if (d > 80.f && !s.is_mounted() && s.best_mount_spell() && !s.in_combat() && !s.is_in_instance() && s.raw().self_bot)
     {

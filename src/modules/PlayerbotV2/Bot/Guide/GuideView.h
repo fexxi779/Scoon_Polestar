@@ -62,6 +62,11 @@ struct GuideView
     ObjectGuid qo_guid;               // nearest usable quest object (box, herb, chest ...) within 200 y, empty = none
     uint32   qo_entry = 0;
     float    qo_x = 0.f, qo_y = 0.f, qo_z = 0.f;
+    // Scoon 2026-12-13: a detour around idle hostile mobs on the path of the guide's current walk (Guide::PlanWalkDetour, world
+    // thread). Applies only to a walk to (det_for_x, det_for_y): walk to (det_x, det_y, det_z) first, then on to the walk's spot.
+    bool     det_set = false;
+    float    det_for_x = 0.f, det_for_y = 0.f;
+    float    det_x = 0.f, det_y = 0.f, det_z = 0.f;
 
     bool OfferAllowed(uint32 q) const { return allow_native || log_mode || std::binary_search(offer_ok.begin(), offer_ok.end(), q); }
     bool IsFocus(uint32 q) const { return std::binary_search(focus.begin(), focus.end(), q); }
@@ -75,6 +80,7 @@ struct GuideView
         offer_ok.clear(); focus.clear(); spots.clear();
         qt_guid.Clear(); qt_entry = 0; qt_x = qt_y = qt_z = 0.f; qs_set = false; qs_x = qs_y = qs_z = 0.f; qs_entry = 0; qt_wanted = false;
         qo_guid.Clear(); qo_entry = 0; qo_x = qo_y = qo_z = 0.f;
+        det_set = false; det_for_x = det_for_y = 0.f; det_x = det_y = det_z = 0.f;
     }
 };
 
