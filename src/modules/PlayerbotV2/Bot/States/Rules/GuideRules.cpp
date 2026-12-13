@@ -44,6 +44,14 @@ void GuideMark(uint64 guid, GuideView const& v)
     else Guide::MarkGoalDone(guid, v.gen, v.step, v.goal);
 }
 
+// Scoon 2026-12-13: a give-up clock stamped before the bot was last seen dead (a corpse run, a spirit healer) restarts now: the time
+// spent dead is not time spent looking for the mob / npc.
+void DeathPause(uint64 guid, uint32& stamp, uint32 now_ms)
+{
+    uint32 const dead_ms = Guide::LastDeadMs(guid);
+    if (stamp && dead_ms && int32(dead_ms - stamp) > 0) stamp = now_ms | 1u;
+}
+
 constexpr float kUseRange = 4.5f;    // accept / turn in / train / bind / flight master: emit inside this
 
 struct Found { bool ok = false; ObjectGuid guid; float x = 0.f, y = 0.f, z = 0.f; };
@@ -170,6 +178,10 @@ bool WalkTo(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit, uint32 
         std::lock_guard<std::mutex> lk(prog_mx);
         Prog& p = progs[s.guid().GetCounter()];
         float const moved = std::sqrt((p.tx - x) * (p.tx - x) + (p.ty - y) * (p.ty - y));
+        // Scoon 2026-12-13: dead since the walk began: a new baseline (it walks from the graveyard / the corpse now).
+        uint32 since_before = p.since;
+        DeathPause(s.guid().GetCounter(), since_before, now_ms);
+        if (since_before != p.since) p.since = 0;
         if (!p.since || moved > 10.f || now_ms - p.since > 120000u)
             p = Prog{ x, y, d, now_ms | 1u };
         else if (d < p.best - 5.f) { p.best = d; p.since = now_ms | 1u; }
@@ -270,6 +282,7 @@ bool AtTarget(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit, Guide
         {
             std::lock_guard<std::mutex> lk(mx);
             auto& e = since[s.guid().GetCounter()];
+            DeathPause(s.guid().GetCounter(), e.second, now_ms);   // Scoon 2026-12-13
             if (e.first != key || !e.second) e = { key, now_ms | 1u };
             else if (now_ms - e.second > 60000u) { give_up = true; e = { 0, 0 }; }
         }
@@ -292,6 +305,7 @@ bool GuideFollowGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
 {
     GuideView const& v = s.raw().guide;
     if (!v.active || v.act == GuideAct::None || v.act == GuideAct::Grind) return false;
+    if (!s.is_alive() || s.is_ghost()) return false;   // Scoon 2026-12-13: dead / a ghost: State_Dead's corpse run drives
     if (s.in_combat() || s.is_casting()) return false;
     if (s.is_in_dungeon()) return false;
     if (ai.in_profession_mode(s.published_at_ms())) return false;
@@ -615,6 +629,7 @@ bool GuideFollowFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
                 {
                     std::lock_guard<std::mutex> lk(seen_mx);
                     Seen& sn = seen[s.guid().GetCounter()];
+                    DeathPause(s.guid().GetCounter(), sn.last, now);   // Scoon 2026-12-13: a corpse run is not "no quest mob seen"
                     if (sn.gen != v.gen || sn.step != v.step || sn.goal != v.goal || !sn.last)
                         sn = Seen{ v.gen, v.step, v.goal, now | 1u };
                     if (!v.qt_guid.IsEmpty() || !v.qo_guid.IsEmpty() || v.rest_first) sn.last = now | 1u;
@@ -869,6 +884,7 @@ bool GuideFollowFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
                     {
                         std::lock_guard<std::mutex> lk(mx);
                         auto& e = since[s.guid().GetCounter()];
+                        DeathPause(s.guid().GetCounter(), e.second, now);   // Scoon 2026-12-13
                         if (e.first != key || !e.second) e = { key, now | 1u };
                         else if (now - e.second > 180000u) { give_up = true; e = { 0, 0 }; }
                     }
@@ -892,6 +908,7 @@ bool GuideFollowFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
                 {
                     std::lock_guard<std::mutex> lk(mx);
                     auto& e = since[s.guid().GetCounter()];
+                    DeathPause(s.guid().GetCounter(), e.second, now);   // Scoon 2026-12-13
                     if (e.first != key || !e.second) e = { key, now | 1u };
                     else if (now - e.second > 60000u) { give_up = true; e = { 0, 0 }; }
                 }

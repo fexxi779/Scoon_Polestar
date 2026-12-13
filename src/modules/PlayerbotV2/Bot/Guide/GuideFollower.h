@@ -45,6 +45,9 @@ void NotePerf(Player const* p, uint32 view_us, uint32 log_us, uint32 mobs_us);
 // waypoints 20-45 y off the camp. A clean one goes in out.det_*; none clean: the bot walks straight. Re-checked every 3 s at most.
 void NoteWalk(uint64 guid, uint32 map, float x, float y, float z);
 void PlanWalkDetour(Player const* p, GuideView& out);
+// Scoon 2026-12-13: GameTime ms of the last snapshot that saw this character dead or a ghost (0 = never). The guide rule restarts its
+// give-up clocks stamped before it, so a corpse run does not count as "no quest mob seen" / "nobody there".
+uint32 LastDeadMs(uint64 guid);
 
 // Bot-logic side: a goal the follower did (trainer visit, hearth bind, flight) counts as done.
 void MarkGoalDone(uint64 guid, uint32 gen, uint16 step, uint8 goal);

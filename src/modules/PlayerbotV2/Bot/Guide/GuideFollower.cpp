@@ -1656,6 +1656,84 @@ void QuestSpawnSearched(uint64 guid, float x, float y)
     g_mob_scan.erase(guid);
 }
 
+// Scoon 2026-12-13: death handling for the guide. Karrz's State_Dead does the release, the corpse run and the spirit healer
+// fallback (no 5 y of progress in 30 s at level 1-10, 90 s to 30); the guide stands aside meanwhile. Kept per character: whether it is
+// dead, the last GameTime ms it was seen dead (the guide rule's own give-up clocks restart past it), and where it died, so the quest
+// mob pick avoids that spot for 5 minutes after the revival, and the bot rests to 80 % first for 3 minutes.
+namespace {
+struct DeathMark
+{
+    bool dead = false, ghost = false;
+    uint32 dead_ms = 0;          // GameTime ms of the last dead tick (0 = never)
+    uint32 died = 0;             // game s of the death
+    uint32 revived = 0;          // game s of the revival (0 = not yet)
+    uint32 map = 0;
+    float x = 0.f, y = 0.f, z = 0.f;
+};
+std::mutex g_death_mx;
+std::unordered_map<uint64, DeathMark> g_death;
+constexpr uint32 kDeathAvoidSec = 300;     // quest mobs near the death spot are avoided this long after the revival
+constexpr float  kDeathAvoidY = 25.f;
+constexpr uint32 kDeathRestSec = 180;      // rest to 80 % HP / 60 % mana this long after the revival
+
+// World thread, from BuildView: the death / ghost / revival edges, logged with [guide_death].
+void NoteLife(Player const* p, uint64 guid)
+{
+    bool const dead = !p->IsAlive();
+    bool const ghost = p->HasPlayerFlag(PLAYER_FLAGS_GHOST);
+    uint32 const now_s = uint32(GameTime::GetGameTime());
+    uint32 const now_ms = GameTime::GetGameTimeMS();
+    std::lock_guard<std::mutex> lk(g_death_mx);
+    DeathMark& d = g_death[guid];
+    if (dead)
+    {
+        if (!d.dead)
+        {
+            d.dead = true; d.ghost = ghost; d.died = now_s; d.revived = 0;
+            // The death spot: the corpse when it is a ghost already (logged in dead), else where it lies.
+            WorldLocation const at = ghost && p->HasCorpse() ? p->GetCorpseLocation() : WorldLocation(p->GetMapId(), p->GetPosition());
+            d.map = at.GetMapId(); d.x = at.GetPositionX(); d.y = at.GetPositionY(); d.z = at.GetPositionZ();
+            TC_LOG_INFO("playerbot.v2", "[guide_death] {} died at ({:.1f},{:.1f},{:.1f}) map {}: guide paused, the bot's dead state "
+                        "releases and runs to the corpse", p->GetName(), d.x, d.y, d.z, d.map);
+        }
+        else if (ghost && !d.ghost)
+        {
+            d.ghost = true;
+            WorldLocation const corpse = p->GetCorpseLocation();
+            float const cd = p->HasCorpse() && corpse.GetMapId() == p->GetMapId()
+                           ? p->GetExactDist2d(corpse.GetPositionX(), corpse.GetPositionY()) : -1.f;
+            TC_LOG_INFO("playerbot.v2", "[guide_death] {} released: ghost at ({:.1f},{:.1f}) map {}, corpse {:.0f} y away{}",
+                        p->GetName(), p->GetPositionX(), p->GetPositionY(), p->GetMapId(), cd, cd < 0.f ? " (another map)" : "");
+        }
+        d.dead_ms = now_ms | 1u;
+        return;
+    }
+    if (d.dead)
+    {
+        d.dead = false; d.ghost = false; d.revived = now_s; d.dead_ms = now_ms | 1u;
+        float const dd = p->GetMapId() == d.map ? p->GetExactDist2d(d.x, d.y) : -1.f;
+        TC_LOG_INFO("playerbot.v2", "[guide_death] {} revived{} at ({:.1f},{:.1f}) map {} hp {:.0f}% after {} s, {:.0f} y from the death "
+                    "spot: rests first, quest mobs within {:.0f} y of it avoided for {} s",
+                    p->GetName(), p->HasAura(15007 /*Resurrection Sickness*/) ? " by the spirit healer" : "", p->GetPositionX(),
+                    p->GetPositionY(), p->GetMapId(), p->GetHealthPct(), now_s - d.died, dd, kDeathAvoidY, kDeathAvoidSec);
+    }
+}
+
+// Under g_death_mx: true when (x, y) on `map` is near this character's recent death spot.
+bool NearDeathSpot(DeathMark const& d, uint32 now_s, uint32 map, float x, float y)
+{
+    if (!d.revived || now_s - d.revived > kDeathAvoidSec || map != d.map) return false;
+    return (x - d.x) * (x - d.x) + (y - d.y) * (y - d.y) <= kDeathAvoidY * kDeathAvoidY;
+}
+}
+
+uint32 LastDeadMs(uint64 guid)
+{
+    std::lock_guard<std::mutex> lk(g_death_mx);
+    auto it = g_death.find(guid);
+    return it == g_death.end() ? 0u : it->second.dead_ms;
+}
+
 void LogGaveUp(uint64 guid, uint32 quest)
 {
     {
@@ -1669,7 +1747,8 @@ void LogGaveUp(uint64 guid, uint32 quest)
 void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
 {
     if (!p || !out.active || out.errand || p->IsInFlight() || !p->IsInWorld() || p->GetMap()->Instanceable()) return;
-    bool const town = out.act == GuideAct::Accept || out.act == GuideAct::Turnin || out.act == GuideAct::Train || out.act == GuideAct::SetHome
+    if (!p->IsAlive()) return;   // Scoon 2026-12-13: dead or a ghost: the corpse run (State_Dead) drives, the quest log waits
+    bool const town =out.act == GuideAct::Accept || out.act == GuideAct::Turnin || out.act == GuideAct::Train || out.act == GuideAct::SetHome
                    || out.act == GuideAct::GetFp || out.act == GuideAct::Buy || out.act == GuideAct::Fly;
     if (town && (!out.has_pos || (out.map == p->GetMapId() && p->GetExactDist2d(out.x, out.y) < 120.f))) return;
     uint64 const guid = p->GetGUID().GetCounter();
@@ -1795,6 +1874,7 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
 void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
 {
     if (!p || !out.active || out.act != GuideAct::Work || !out.quest) return;
+    if (!p->IsAlive()) return;   // Scoon 2026-12-13: dead or a ghost: no quest mob search (State_Dead drives)
     std::vector<uint32> wanted_go;
     std::vector<uint32> const wanted = WantedEntries(s, out.quest, &wanted_go);
     bool open = false;   // anything of the goal's quest still to do with mobs, drops or objects
@@ -1810,6 +1890,53 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
     if (!p->IsInCombat()
         && (p->GetHealthPct() < 55.f || (p->GetPowerType() == POWER_MANA && p->GetMaxPower(POWER_MANA) > 0 && p->GetPowerPct(POWER_MANA) < 35.f)))
         out.rest_first = true;
+    // Scoon 2026-12-13: just revived (50 % HP, the spirit healer's sickness): rest to 80 % HP / 60 % mana before the next pull, and keep
+    // off the spot that killed it. A copy of the death mark, read once.
+    uint32 const now_s = uint32(GameTime::GetGameTime());
+    DeathMark death;
+    {
+        std::lock_guard<std::mutex> lk(g_death_mx);
+        if (auto it = g_death.find(p->GetGUID().GetCounter()); it != g_death.end()) death = it->second;
+    }
+    if (!p->IsInCombat() && death.revived && now_s - death.revived <= kDeathRestSec
+        && (p->GetHealthPct() < 80.f || (p->GetPowerType() == POWER_MANA && p->GetMaxPower(POWER_MANA) > 0 && p->GetPowerPct(POWER_MANA) < 60.f)))
+    {
+        if (!out.rest_first)
+        {
+            static std::mutex rest_log_mx;
+            static std::unordered_map<uint64, uint32> rest_logged;   // guid -> death (game s) already logged
+            std::lock_guard<std::mutex> lk(rest_log_mx);
+            uint32& logged = rest_logged[p->GetGUID().GetCounter()];
+            if (logged != death.died)
+            {
+                logged = death.died;
+                TC_LOG_INFO("playerbot.v2", "[guide_death] {} rests after the revival: hp {:.0f}%, no new pull until 80 % (60 % mana)",
+                            p->GetName(), p->GetHealthPct());
+            }
+        }
+        out.rest_first = true;
+    }
+    bool avoid_logged = false;
+    auto near_death = [&](float x, float y)
+    {
+        if (!NearDeathSpot(death, now_s, p->GetMapId(), x, y)) return false;
+        if (!avoid_logged)
+        {
+            avoid_logged = true;
+            static std::mutex av_log_mx;
+            static std::unordered_map<uint64, uint32> av_last;   // guid -> game s of the last line (one per 30 s)
+            std::lock_guard<std::mutex> lk(av_log_mx);
+            uint32& t = av_last[p->GetGUID().GetCounter()];
+            if (!t || now_s - t >= 30)
+            {
+                t = now_s;
+                TC_LOG_INFO("playerbot.v2", "[guide_death] {} quest={}: quest mobs within {:.0f} y of the death spot ({:.0f},{:.0f}) taken "
+                            "only when nothing else is in range ({} s left)", p->GetName(), out.quest, kDeathAvoidY, death.x, death.y,
+                            kDeathAvoidSec - (now_s - death.revived));
+            }
+        }
+        return true;
+    };
 
     // Scoon 2026-12-13: the scans below run every ~2 s per bot, or at once when the goal quest or map changed, a cached target is no
     // longer one (dead, gone, out of range, someone else's fight, its objective done) or the cached spawn point was searched
@@ -1923,6 +2050,7 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
                     ++pack;
             float d = cd.base + 60.f * pack;
             if (pack >= 3) d += 1000.f;
+            if (near_death(cd.c->GetPositionX(), cd.c->GetPositionY())) d += 2000.f;   // Scoon 2026-12-13: what killed it: only when nothing else
             if (!best || d < bd) { best = cd.c; bd = d; }
         }
         if (best)
@@ -1966,7 +2094,9 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
             if (Searched(guid, sp[1], sp[2], now)) continue;
             float const d = p->GetExactDist2dSq(sp[1], sp[2]);
             if (d > 1500.f * 1500.f) continue;   // the other end of the continent is not this goal's camp
-            if (!out.qs_set || d < sd) { out.qs_set = true; sd = d; out.qs_x = sp[1]; out.qs_y = sp[2]; out.qs_z = sp[3]; out.qs_entry = e; }
+            float ds = d;
+            if (near_death(sp[1], sp[2])) ds += 3000.f * 3000.f;   // Scoon 2026-12-13: the death spot's camp after every other one
+            if (!out.qs_set || ds < sd) { out.qs_set = true; sd = ds; out.qs_x = sp[1]; out.qs_y = sp[2]; out.qs_z = sp[3]; out.qs_entry = e; }
         }
     };
     for (uint32 e : wanted) consider(SpawnsOf(e), e);
@@ -2664,11 +2794,14 @@ void BuildView(Player const* p, GuideView& out)
         uint32 const gap = pr.last_seen ? t - pr.last_seen : 0;
         if (gap > 30 && pr.goal_since) pr.goal_since += gap;   // self-bot was off: pause
         pr.last_seen = t;
+        // Scoon 2026-12-13: dead or a ghost: the goal clock waits (a corpse run must not time the goal out and skip it).
+        NoteLife(p, guid);
+        if (!p->IsAlive() && gap <= 30 && pr.goal_since) pr.goal_since += gap;
         // Scoon 2026-12-02: riding / a mount at 40 comes first; the guide's goal clock waits while it runs.
         // Scoon 2026-12-13: bags full / gear breaking: the vendor run comes first (the guide's goal clock waits while it runs).
         if (PickVendorErrand(p, out) || PickErrand(p, out))
         {
-            if (gap <= 30 && pr.goal_since) pr.goal_since += gap;
+            if (gap <= 30 && pr.goal_since && p->IsAlive()) pr.goal_since += gap;   // (dead: paused above already, Scoon 2026-12-13)
             return;
         }
     }
