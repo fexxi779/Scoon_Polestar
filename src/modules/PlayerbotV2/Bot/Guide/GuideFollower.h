@@ -39,6 +39,7 @@ void LogGaveUp(uint64 guid, uint32 quest);   // a log-mode quest given up (no mo
 void QuestSpawnSearched(uint64 guid, float x, float y);
 // Scoon 2026-12-13: a target FindQuestMobs' watchdog blacklisted (unreachable, never came): the rules don't attack it either.
 bool EngageBlacklisted(uint64 guid, ObjectGuid t);
+void NoteEngageSteer(uint64 guid);   // the guide rule walked to / attacked / used its committed target now (the watchdog's clocks run)
 // Scoon 2026-12-13: guide cost of one snapshot (microseconds); logs `[guide_perf]` at most once a minute per bot. Any thread.
 void NotePerf(Player const* p, uint32 view_us, uint32 log_us, uint32 mobs_us);
 // Scoon 2026-12-13: walks that go around mob camps. The guide's walker (bot worker) notes where it is walking (NoteWalk); the next

@@ -1677,7 +1677,9 @@ std::unordered_map<uint64, std::unordered_map<ObjectGuid, uint32>> g_engage_bl; 
 // navmesh can't reach are skipped for 10 minutes. Both under g_scan_mx.
 struct LogCommit { uint32 quest = 0; bool turnin = false; };
 std::unordered_map<uint64, LogCommit> g_log_commit;
-std::unordered_map<uint64, std::vector<std::array<float, 3>>> g_turnin_bad;   // bot -> (x, y, until game s)
+struct BadSpot { float x, y; uint32 until; };
+std::unordered_map<uint64, std::vector<BadSpot>> g_turnin_bad;   // bot -> spot, until (game s)
+std::unordered_map<uint64, uint32> g_engage_steer;   // bot -> getMSTime the guide rule last walked to / attacked its target
 constexpr uint32 kEngageBlacklistMs = 180000u;
 constexpr uint32 kEngageStallMs     = 15000u;
 constexpr uint32 kEngagePullMs      = 10000u;
@@ -1698,7 +1700,9 @@ void EngageBlacklist(Player const* p, ObjectGuid t, uint32 entry, uint32 now_ms,
     {
         std::lock_guard<std::mutex> lk(g_scan_mx);
         auto& bl = g_engage_bl[guid];
-        if (bl.size() > 256) bl.clear();
+        if (bl.size() > 32)
+            for (auto it = bl.begin(); it != bl.end();)
+                it = int32(it->second - now_ms) <= 0 ? bl.erase(it) : std::next(it);
         bl[t] = now_ms + kEngageBlacklistMs;
         auto it = g_engage.find(guid);
         if (it != g_engage.end() && it->second.target == t) it->second.target.Clear();
@@ -1708,18 +1712,24 @@ void EngageBlacklist(Player const* p, ObjectGuid t, uint32 entry, uint32 now_ms,
 }
 
 // The navmesh reaches (x, y, z): a full path whose end is within 6 y of it, and not a long way round (a ledge seen from below).
+// Only answers "no" when it can tell: within 150 y (further off the end's tiles may not be loaded, and the path budget runs out), with
+// the bot itself on the navmesh (swimming, falling, on a boat: the start fails, not the target). Anything else counts as reachable;
+// the watchdog and WalkTo's no-progress check catch what this lets through.
 bool Reachable(Player const* p, float x, float y, float z, float* len_out = nullptr)
 {
     float const straight = p->GetExactDist(x, y, z);
+    if (len_out) *len_out = straight;
+    if (straight > 150.f || p->IsInWater() || p->IsFalling() || p->GetTransport() || p->IsFlying()) return true;
     PathGenerator path(p);
-    if (!path.CalculatePath(x, y, z, false)) return false;
+    if (!BotMovement::SehSafeCalculatePath(path, x, y, z)) return true;   // the guarded call failed (tile streaming): can't tell
     uint32 const type = path.GetPathType();
-    if (type & PATHFIND_NOT_USING_PATH) { if (len_out) *len_out = straight; return true; }   // no navmesh here: can't tell
+    if (type & (PATHFIND_NOT_USING_PATH | PATHFIND_FARFROMPOLY_START)) return true;   // no navmesh here / the bot is off it
     if (type & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE)) return false;
     auto const& pts = path.GetPath();
-    if (pts.size() < 2) { if (len_out) *len_out = straight; return straight < 6.f; }
+    if (pts.size() < 2) return straight < 6.f;
     G3D::Vector3 const& e = pts.back();
-    if ((e.x - x) * (e.x - x) + (e.y - y) * (e.y - y) + (e.z - z) * (e.z - z) > 6.f * 6.f) return false;
+    // In 2D within 6 y, and z within 15 (a mob hovering over the mesh, a box on a cart).
+    if ((e.x - x) * (e.x - x) + (e.y - y) * (e.y - y) > 6.f * 6.f || std::fabs(e.z - z) > 15.f) return false;
     float len = 0.f;
     for (size_t k = 1; k < pts.size(); ++k) len += (pts[k] - pts[k - 1]).length();
     if (len > straight * 2.2f + 30.f) return false;
@@ -1727,6 +1737,12 @@ bool Reachable(Player const* p, float x, float y, float z, float* len_out = null
     return true;
 }
 } // namespace
+
+void NoteEngageSteer(uint64 guid)
+{
+    std::lock_guard<std::mutex> lk(g_scan_mx);
+    g_engage_steer[guid] = getMSTime();
+}
 
 bool EngageBlacklisted(uint64 guid, ObjectGuid t)
 {
@@ -1858,14 +1874,14 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
         auto it = g_gaveup.find(guid);
         if (it != g_gaveup.end()) gave = it->second;
     }
-    std::vector<std::array<float, 3>> bad;
+    std::vector<BadSpot> bad;
     LogCommit commit;
     {
         std::lock_guard<std::mutex> lk(g_scan_mx);
         if (auto it = g_turnin_bad.find(guid); it != g_turnin_bad.end())
         {
             auto& v = it->second;
-            v.erase(std::remove_if(v.begin(), v.end(), [&](auto const& b) { return uint32(b[2]) <= now; }), v.end());
+            v.erase(std::remove_if(v.begin(), v.end(), [&](BadSpot const& b) { return b.until <= now; }), v.end());
             bad = v;
         }
         if (auto it = g_log_commit.find(guid); it != g_log_commit.end()) commit = it->second;
@@ -1881,7 +1897,7 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
             if (uint32(sp[0]) != map || !SpawnPhaseOk(p, sp)) continue;
             bool is_bad = false;
             for (auto const& b : bad)
-                if (std::fabs(b[0] - sp[1]) < 3.f && std::fabs(b[1] - sp[2]) < 3.f) { is_bad = true; break; }
+                if (std::fabs(b.x - sp[1]) < 3.f && std::fabs(b.y - sp[2]) < 3.f) { is_bad = true; break; }
             if (is_bad) continue;
             float const dd = p->GetExactDist2d(sp[1], sp[2]);
             if (dd > 2000.f) continue;
@@ -1943,7 +1959,7 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
         TC_LOG_INFO("playerbot.v2", "[guide_log] {} turn-in spot ({:.0f},{:.0f}) of quest {} has no path: skipped for 10 min", p->GetName(),
                     best.x, best.y, best.quest);
         std::lock_guard<std::mutex> lk(g_scan_mx);
-        g_turnin_bad[guid].push_back({ best.x, best.y, float(now + 600) });
+        g_turnin_bad[guid].push_back(BadSpot{ best.x, best.y, now + 600 });
         g_log_pick.erase(guid);
         return;
     }
@@ -2016,7 +2032,7 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
         if (auto it = g_death.find(p->GetGUID().GetCounter()); it != g_death.end()) death = it->second;
     }
     if (!p->IsInCombat() && death.revived && now_s - death.revived <= kDeathRestSec
-        && (p->GetHealthPct() < 80.f || (p->GetPowerType() == POWER_MANA && p->GetMaxPower(POWER_MANA) > 0 && p->GetPowerPct(POWER_MANA) < 60.f)))
+        && (p->GetHealthPct() < 70.f || (p->GetPowerType() == POWER_MANA && p->GetMaxPower(POWER_MANA) > 0 && p->GetPowerPct(POWER_MANA) < 50.f)))
     {
         if (!out.rest_first)
         {
@@ -2094,18 +2110,28 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
             if (valid)
             {
                 float const d = p->GetExactDist2d(t);
+                // The clocks only run while the guide rule is steering at this target (walked to / attacked it in the last 3 s) and the
+                // bot isn't busy (fighting, eating, resting, casting): herbing, a profession step, a vendor run or a meal is not a stall.
+                uint32 steer = 0;
+                {
+                    std::lock_guard<std::mutex> lk(g_scan_mx);
+                    if (auto it = g_engage_steer.find(guid); it != g_engage_steer.end()) steer = it->second;
+                }
+                bool const steering = steer && getMSTimeDiff(steer, now_ms) < 3000u;
                 bool const busy = p->IsInCombat() || out.rest_first || p->IsNonMeleeSpellCast(false) || p->HasUnitState(UNIT_STATE_CASTING)
-                               || p->IsSitState();
+                               || p->IsSitState() || !steering;
                 if (busy || d < st.best - 3.f) { st.best = std::min(st.best, d); st.progress_ms = now_ms; }
                 char const* stall = nullptr;
                 if (!busy && getMSTimeDiff(st.progress_ms, now_ms) > kEngageStallMs) stall = "no progress toward it for 15 s";
                 float const reach = cc ? 8.f : 5.f;
-                if (d <= reach && !(cc && cc->IsInCombat()) && !p->IsInCombat())
+                uint32 const pull_ms = cc ? (p->HasStealthAura() ? 20000u : kEngagePullMs) : 15000u;   // a stealthed opener lines up first
+                if (!busy && d <= reach && !(cc && cc->IsInCombat()))
                 {
                     if (!st.inrange_ms) st.inrange_ms = now_ms;
-                    else if (getMSTimeDiff(st.inrange_ms, now_ms) > (cc ? kEngagePullMs : 15000u))
-                        stall = cc ? "in reach 10 s and it never came" : "at it 15 s and it was not used";
+                    else if (getMSTimeDiff(st.inrange_ms, now_ms) > pull_ms)
+                        stall = cc ? "in reach and it never came" : "at it 15 s and it was not used";
                 }
+                else if (busy) { if (st.inrange_ms) st.inrange_ms = now_ms; }   // held, not counted
                 else st.inrange_ms = 0;
                 if (stall)
                     EngageBlacklist(p, st.target, st.entry, now_ms, stall);   // falls through to a new pick below

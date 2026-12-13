@@ -38,6 +38,16 @@ namespace Playerbot {
 namespace {
 
 // Scoon 2026-12-13: a goal done / given up. A quest-log view (no guide goal) marks the quest instead: left alone for 20 minutes.
+// Scoon 2026-12-13: how near the bot walks before it attacks. Melee (warrior, rogue, paladin, death knight, a druid in cat / bear
+// form) 5 y; hunters 30; other casters 26.
+float GuidePullReach(BotSnapshotView const& s)
+{
+    uint8 const cls = s.cls();
+    if (cls == CLASS_WARRIOR || cls == CLASS_ROGUE || cls == CLASS_PALADIN || cls == CLASS_DEATH_KNIGHT) return 5.f;
+    if (cls == CLASS_DRUID && (s.has_aura(768) || s.has_aura(5487) || s.has_aura(9634))) return 5.f;
+    return cls == CLASS_HUNTER ? 30.f : 26.f;
+}
+
 void GuideMark(uint64 guid, GuideView const& v)
 {
     if (v.log_mode) Guide::LogGaveUp(guid, v.quest);
@@ -601,7 +611,7 @@ bool GuideFollowFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
             {
                 if (!u.guid.IsCreature() || u.hp <= 0 || u.untargetable || u.is_pacified) continue;
                 if (u.victim != ObjectGuid::Empty && u.victim != s.guid()) continue;   // someone else's fight
-                if (u.level > s.level() + 4u) continue;
+                if (u.level > s.level() + 3u) continue;   // Scoon 2026-12-13: as FindQuestMobs
                 if (recent_active && u.guid == recent) continue;   // the engage that was just refused
                 if (!Guide::IsQuestTargetMob(s.raw(), u.entry)) continue;
                 if (GuideDestSkipped(s.guid().GetCounter(), u.x, u.y, now)) continue;   // its spot proved unreachable
@@ -613,6 +623,13 @@ bool GuideFollowFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
             if (target && (!v.qt_guid.IsEmpty() || (v.rest_first && !s.in_combat()))) target = nullptr;
             if (target)
             {
+                // Scoon 2026-12-13: into the class's pull reach first (see GuidePullReach).
+                float const td = std::sqrt(target_d);
+                if (td > GuidePullReach(s))
+                {
+                    GuideWorkLog(s, v, "near_walk", target->entry, td, now);
+                    return WalkTo(s, ai, emit, s.map_id(), target->x, target->y, target->z, "idle:guide_work_mob", now);
+                }
                 if (!emit.start_attack(target->guid)) return true;
                 ai.note_engage(target->guid, now);
                 ai.set_last_rule_fired("idle:guide_work_kill");
@@ -655,10 +672,8 @@ bool GuideFollowFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
                 float const d = std::sqrt((v.qt_x - bx) * (v.qt_x - bx) + (v.qt_y - by) * (v.qt_y - by));
                 // Scoon 2026-12-13: walk into the class's pull reach first. A melee bot "attacked" from 28 y and stood there: the attack
                 // only names the victim, nothing walked it in, and the mob never noticed it.
-                uint8 const cls = s.cls();
-                float const reach = (cls == CLASS_WARRIOR || cls == CLASS_ROGUE || cls == CLASS_PALADIN || cls == CLASS_DEATH_KNIGHT) ? 5.f
-                                  : cls == CLASS_HUNTER ? 30.f : 26.f;
-                if (d <= reach)
+                Guide::NoteEngageSteer(s.guid().GetCounter());
+                if (d <= GuidePullReach(s))
                 {
                     if (!emit.start_attack(v.qt_guid)) return true;
                     ai.note_engage(v.qt_guid, now);
@@ -681,10 +696,13 @@ bool GuideFollowFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
                     if (d >= obj_d || !Guide::IsQuestTargetObject(s.raw(), o.entry)) continue;
                     if (GuideObjectSkipped(s.guid().GetCounter(), o.guid.GetCounter(), now)) continue;
                     if (GuideDestSkipped(s.guid().GetCounter(), o.x, o.y, now)) continue;
+                    if (Guide::EngageBlacklisted(s.guid().GetCounter(), o.guid)) continue;   // Scoon 2026-12-13: no path / not usable
+                    if (!v.qo_guid.IsEmpty() && o.guid == v.qo_guid) { obj_d = d; obj = &o; break; }   // the committed one first
                     obj_d = d; obj = &o;
                 }
                 if (obj)
                 {
+                    if (obj->guid == v.qo_guid) Guide::NoteEngageSteer(s.guid().GetCounter());
                     if (obj_d > 4.f * 4.f)
                     {
                         GuideWorkLog(s, v, "object", obj->entry, std::sqrt(obj_d), now);
@@ -704,6 +722,7 @@ bool GuideFollowFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
                 && !GuideDestSkipped(s.guid().GetCounter(), v.qo_x, v.qo_y, now))
             {
                 float const d = std::sqrt((v.qo_x - bx) * (v.qo_x - bx) + (v.qo_y - by) * (v.qo_y - by));
+                Guide::NoteEngageSteer(s.guid().GetCounter());
                 if (d > 4.f)
                 {
                     GuideWorkLog(s, v, "object_far", v.qo_entry, d, now);
