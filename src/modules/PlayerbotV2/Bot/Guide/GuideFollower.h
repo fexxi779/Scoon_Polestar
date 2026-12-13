@@ -37,6 +37,9 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out);
 void LogPick(Player const* p, BotSnapshot const& s, GuideView& out);
 void LogGaveUp(uint64 guid, uint32 quest);   // a log-mode quest given up (no mob for 3 min, nobody at the turn-in): 20 min off
 void QuestSpawnSearched(uint64 guid, float x, float y);
+// Scoon 2026-12-13: GameTime ms of the last snapshot that saw this character dead or a ghost (0 = never). The guide rule restarts its
+// give-up clocks stamped before it, so a corpse run does not count as "no quest mob seen" / "nobody there".
+uint32 LastDeadMs(uint64 guid);
 
 // Bot-logic side: a goal the follower did (trainer visit, hearth bind, flight) counts as done.
 void MarkGoalDone(uint64 guid, uint32 gen, uint16 step, uint8 goal);
