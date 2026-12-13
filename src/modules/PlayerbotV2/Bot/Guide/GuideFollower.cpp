@@ -1953,8 +1953,10 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
     if (kept.ok && best.ok && best.quest != kept.quest && !(best.act == GuideAct::Turnin && kept.act != GuideAct::Turnin)
         && best.d > kept.d - 150.f)
         best = kept;
-    // A turn-in spot the navmesh can't reach (a cliff, the other faction's copy): skipped for 10 minutes, picked again next build.
-    if (best.ok && best.act == GuideAct::Turnin && !Reachable(p, best.x, best.y, best.z))
+    // A turn-in spot the navmesh can't reach (a cliff): skipped for 10 minutes, picked again next build. Only a far spot is checked
+    // (beyond 40 y): a near npc the bot can see is walked in by the rule's last approach (its hut floor may not be meshed), and
+    // skipping it sent Wet to the same npc's other spawn 360 y off and back.
+    if (best.ok && best.act == GuideAct::Turnin && p->GetExactDist2d(best.x, best.y) > 40.f && !Reachable(p, best.x, best.y, best.z))
     {
         TC_LOG_INFO("playerbot.v2", "[guide_log] {} turn-in spot ({:.0f},{:.0f}) of quest {} has no path: skipped for 10 min", p->GetName(),
                     best.x, best.y, best.quest);

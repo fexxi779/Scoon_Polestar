@@ -265,9 +265,53 @@ bool AtTarget(BotSnapshotView const& s, BotAI& ai, BotIntentEmitter& emit, Guide
 {
     Found f = FindNpc(s, v.npc);
     if (!f.ok) f = FindObject(s, v.object);
+    // Scoon 2026-12-13: the npc / object seen lately stays the target for a minute. It dropped out of the nearby list at the edge of its
+    // range and the walk went to the guide's (or the spawn table's) spot instead, then it came back in view: Wet walked back and forth.
+    {
+        struct Seen { uint32 npc = 0, object = 0; Found f; uint32 at = 0; };
+        static std::mutex seen_mx;
+        static std::unordered_map<uint64, Seen> seen;
+        std::lock_guard<std::mutex> lk(seen_mx);
+        Seen& e = seen[s.guid().GetCounter()];
+        if (f.ok) e = Seen{ v.npc, v.object, f, now_ms | 1u };
+        else if (e.at && e.npc == v.npc && e.object == v.object && now_ms - e.at < 60000u) f = e.f;
+    }
     if (f.ok)
     {
         float const d = Dist2d(s, f.x, f.y);
+        // Scoon 2026-12-13: the last approach. Within 30 y of it for 6 s and still not in reach: the navmesh has no way to its spot
+        // (an npc inside a hut whose floor isn't meshed: path_fail NoPath, dstpoly=0, the bot shuffling at the edge). A straight move,
+        // as a player would walk in. 40 s of that and still not there: given up (the quest log / guide picks again).
+        bool direct = false, give_up = false;
+        if (d > kUseRange && d <= 30.f)
+        {
+            static std::mutex near_mx;
+            static std::unordered_map<uint64, std::pair<ObjectGuid, uint32>> near_since;
+            std::lock_guard<std::mutex> lk(near_mx);
+            auto& e = near_since[s.guid().GetCounter()];
+            DeathPause(s.guid().GetCounter(), e.second, now_ms);
+            if (e.first != f.guid || !e.second) e = { f.guid, now_ms | 1u };
+            else if (now_ms - e.second > 40000u) { give_up = true; e = { ObjectGuid::Empty, 0 }; }
+            else if (now_ms - e.second > 6000u) direct = true;
+        }
+        if (give_up)
+        {
+            TC_LOG_INFO("playerbot.v2", "[guide_step] {} {} quest={} target={}: 40 s within 30 y and never in reach, given up", s.name(), tag,
+                        v.quest, f.guid.GetEntry());
+            if (v.vendor_errand) Guide::VendorErrandFailed(s.guid().GetCounter(), f.x, f.y);
+            else if (v.errand) Guide::ErrandFailed(s.guid().GetCounter());
+            else GuideMark(s.guid().GetCounter(), v);
+            return true;
+        }
+        if (direct)
+        {
+            if (GuideLogDue(s.guid().GetCounter(), now_ms))
+                TC_LOG_INFO("playerbot.v2", "[guide_step] {} {} quest={} target={} dist={:.1f}: no path in, walking straight to it", s.name(), tag,
+                            v.quest, f.guid.GetEntry(), d);
+            emit.move_to(f.x, f.y, f.z, /*run*/ true, /*direct*/ true);
+            ai.set_last_rule_fired(tag);
+            return true;
+        }
         if (d <= kUseRange)
         {
             emit.face_target(f.guid);
