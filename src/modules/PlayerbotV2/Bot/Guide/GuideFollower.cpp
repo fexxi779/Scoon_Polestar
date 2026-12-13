@@ -1656,6 +1656,84 @@ void QuestSpawnSearched(uint64 guid, float x, float y)
     g_mob_scan.erase(guid);
 }
 
+// ---- Scoon 2026-12-13: engagement (HonorBuddy style). The bot commits to ONE target (quest mob or quest object) and keeps it until
+// it is dead / used, or the watchdog blacklists it: no 3 y of progress toward it for 15 s out of combat, or 10 s in pull reach
+// (8 y) without the mob coming. Candidates are checked on the navmesh before the commit: a mob across a cliff, on a ledge or in a
+// building with no way in is blacklisted at once. Blacklisted targets are left alone for 3 minutes. This ends the back and forth of
+// re-picking the nearest mob every scan (two mobs at the same distance, one of them unreachable: attack_start 28 y away, forever).
+namespace {
+struct EngageState
+{
+    uint32 quest = 0, map = 0;
+    ObjectGuid target;
+    bool is_go = false;
+    uint32 entry = 0;
+    uint32 picked_ms = 0, progress_ms = 0, inrange_ms = 0;
+    float best = 0.f;
+};
+std::unordered_map<uint64, EngageState> g_engage;                                        // under g_scan_mx
+std::unordered_map<uint64, std::unordered_map<ObjectGuid, uint32>> g_engage_bl;          // bot -> target -> until (ms), under g_scan_mx
+// Scoon 2026-12-13: the quest-log pick sticks to its quest (another one must be 150 y nearer, or a turn-in), and turn-in spots the
+// navmesh can't reach are skipped for 10 minutes. Both under g_scan_mx.
+struct LogCommit { uint32 quest = 0; bool turnin = false; };
+std::unordered_map<uint64, LogCommit> g_log_commit;
+std::unordered_map<uint64, std::vector<std::array<float, 3>>> g_turnin_bad;   // bot -> (x, y, until game s)
+constexpr uint32 kEngageBlacklistMs = 180000u;
+constexpr uint32 kEngageStallMs     = 15000u;
+constexpr uint32 kEngagePullMs      = 10000u;
+
+bool EngageBlacklistedLocked(uint64 guid, ObjectGuid t, uint32 now_ms)
+{
+    auto it = g_engage_bl.find(guid);
+    if (it == g_engage_bl.end()) return false;
+    auto b = it->second.find(t);
+    if (b == it->second.end()) return false;
+    if (int32(b->second - now_ms) <= 0) { it->second.erase(b); return false; }
+    return true;
+}
+
+void EngageBlacklist(Player const* p, ObjectGuid t, uint32 entry, uint32 now_ms, char const* why)
+{
+    uint64 const guid = p->GetGUID().GetCounter();
+    {
+        std::lock_guard<std::mutex> lk(g_scan_mx);
+        auto& bl = g_engage_bl[guid];
+        if (bl.size() > 256) bl.clear();
+        bl[t] = now_ms + kEngageBlacklistMs;
+        auto it = g_engage.find(guid);
+        if (it != g_engage.end() && it->second.target == t) it->second.target.Clear();
+        g_mob_scan.erase(guid);
+    }
+    TC_LOG_INFO("playerbot.v2", "[guide_engage] {} blacklists {} {} for 3 min: {}", p->GetName(), t.IsGameObject() ? "object" : "mob", entry, why);
+}
+
+// The navmesh reaches (x, y, z): a full path whose end is within 6 y of it, and not a long way round (a ledge seen from below).
+bool Reachable(Player const* p, float x, float y, float z, float* len_out = nullptr)
+{
+    float const straight = p->GetExactDist(x, y, z);
+    PathGenerator path(p);
+    if (!path.CalculatePath(x, y, z, false)) return false;
+    uint32 const type = path.GetPathType();
+    if (type & PATHFIND_NOT_USING_PATH) { if (len_out) *len_out = straight; return true; }   // no navmesh here: can't tell
+    if (type & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE)) return false;
+    auto const& pts = path.GetPath();
+    if (pts.size() < 2) { if (len_out) *len_out = straight; return straight < 6.f; }
+    G3D::Vector3 const& e = pts.back();
+    if ((e.x - x) * (e.x - x) + (e.y - y) * (e.y - y) + (e.z - z) * (e.z - z) > 6.f * 6.f) return false;
+    float len = 0.f;
+    for (size_t k = 1; k < pts.size(); ++k) len += (pts[k] - pts[k - 1]).length();
+    if (len > straight * 2.2f + 30.f) return false;
+    if (len_out) *len_out = len;
+    return true;
+}
+} // namespace
+
+bool EngageBlacklisted(uint64 guid, ObjectGuid t)
+{
+    std::lock_guard<std::mutex> lk(g_scan_mx);
+    return EngageBlacklistedLocked(guid, t, getMSTime());
+}
+
 // Scoon 2026-12-13: death handling for the guide. Karrz's State_Dead does the release, the corpse run and the spirit healer
 // fallback (no 5 y of progress in 30 s at level 1-10, 90 s to 30); the guide stands aside meanwhile. Kept per character: whether it is
 // dead, the last GameTime ms it was seen dead (the guide rule's own give-up clocks restart past it), and where it died, so the quest
@@ -1780,6 +1858,19 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
         auto it = g_gaveup.find(guid);
         if (it != g_gaveup.end()) gave = it->second;
     }
+    std::vector<std::array<float, 3>> bad;
+    LogCommit commit;
+    {
+        std::lock_guard<std::mutex> lk(g_scan_mx);
+        if (auto it = g_turnin_bad.find(guid); it != g_turnin_bad.end())
+        {
+            auto& v = it->second;
+            v.erase(std::remove_if(v.begin(), v.end(), [&](auto const& b) { return uint32(b[2]) <= now; }), v.end());
+            bad = v;
+        }
+        if (auto it = g_log_commit.find(guid); it != g_log_commit.end()) commit = it->second;
+    }
+    Best kept;   // the committed quest's own best this pick
     {
     std::lock_guard<std::mutex> lk(g_spawn_mx);
     auto nearest = [&](std::vector<std::array<float, 7>> const& v, float& d, std::array<float, 7>& at)
@@ -1788,6 +1879,10 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
         for (auto const& sp : v)
         {
             if (uint32(sp[0]) != map || !SpawnPhaseOk(p, sp)) continue;
+            bool is_bad = false;
+            for (auto const& b : bad)
+                if (std::fabs(b[0] - sp[1]) < 3.f && std::fabs(b[1] - sp[2]) < 3.f) { is_bad = true; break; }
+            if (is_bad) continue;
             float const dd = p->GetExactDist2d(sp[1], sp[2]);
             if (dd > 2000.f) continue;
             if (!found || dd < d) { d = dd; at = sp; found = true; }
@@ -1805,6 +1900,7 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
                 float d = 0.f; std::array<float, 7> at{};
                 if (!nearest(SpawnsOf(entry), d, at)) continue;
                 d -= 150.f;   // turn-ins first
+                if (q.quest_id == commit.quest && (!kept.ok || d < kept.d)) kept = Best{ true, d, GuideAct::Turnin, q.quest_id, entry, 0, at[1], at[2], at[3] };
                 if (!best.ok || d < best.d) best = Best{ true, d, GuideAct::Turnin, q.quest_id, entry, 0, at[1], at[2], at[3] };
             }
             for (auto const& [qid, entry] : sObjectMgr->GetGOQuestInvolvedRelationReverseBounds(q.quest_id))
@@ -1812,6 +1908,7 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
                 float d = 0.f; std::array<float, 7> at{};
                 if (!nearest(GoSpawnsOf(entry), d, at)) continue;
                 d -= 150.f;
+                if (q.quest_id == commit.quest && (!kept.ok || d < kept.d)) kept = Best{ true, d, GuideAct::Turnin, q.quest_id, 0, entry, at[1], at[2], at[3] };
                 if (!best.ok || d < best.d) best = Best{ true, d, GuideAct::Turnin, q.quest_id, 0, entry, at[1], at[2], at[3] };
             }
             continue;
@@ -1822,16 +1919,36 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
         for (uint32 e : mobs)
         {
             float d = 0.f; std::array<float, 7> at{};
-            if (nearest(SpawnsOf(e), d, at) && (!best.ok || d < best.d)) best = Best{ true, d, GuideAct::Work, q.quest_id, 0, 0, at[1], at[2], at[3] };
+            if (!nearest(SpawnsOf(e), d, at)) continue;
+            if (q.quest_id == commit.quest && (!kept.ok || d < kept.d)) kept = Best{ true, d, GuideAct::Work, q.quest_id, 0, 0, at[1], at[2], at[3] };
+            if (!best.ok || d < best.d) best = Best{ true, d, GuideAct::Work, q.quest_id, 0, 0, at[1], at[2], at[3] };
         }
         for (uint32 e : go)
         {
             float d = 0.f; std::array<float, 7> at{};
-            if (nearest(GoSpawnsOf(e), d, at) && (!best.ok || d < best.d)) best = Best{ true, d, GuideAct::Work, q.quest_id, 0, 0, at[1], at[2], at[3] };
+            if (!nearest(GoSpawnsOf(e), d, at)) continue;
+            if (q.quest_id == commit.quest && (!kept.ok || d < kept.d)) kept = Best{ true, d, GuideAct::Work, q.quest_id, 0, 0, at[1], at[2], at[3] };
+            if (!best.ok || d < best.d) best = Best{ true, d, GuideAct::Work, q.quest_id, 0, 0, at[1], at[2], at[3] };
         }
     }
     }
+    // Stick to the committed quest: another one wins only 150 y nearer, or when it is a turn-in and the commit isn't (finishing a quest
+    // and handing it in on the way is what a player does). Ends the back and forth between two quests whose camps lie apart.
+    if (kept.ok && best.ok && best.quest != kept.quest && !(best.act == GuideAct::Turnin && kept.act != GuideAct::Turnin)
+        && best.d > kept.d - 150.f)
+        best = kept;
+    // A turn-in spot the navmesh can't reach (a cliff, the other faction's copy): skipped for 10 minutes, picked again next build.
+    if (best.ok && best.act == GuideAct::Turnin && !Reachable(p, best.x, best.y, best.z))
+    {
+        TC_LOG_INFO("playerbot.v2", "[guide_log] {} turn-in spot ({:.0f},{:.0f}) of quest {} has no path: skipped for 10 min", p->GetName(),
+                    best.x, best.y, best.quest);
+        std::lock_guard<std::mutex> lk(g_scan_mx);
+        g_turnin_bad[guid].push_back({ best.x, best.y, float(now + 600) });
+        g_log_pick.erase(guid);
+        return;
+    }
     std::lock_guard<std::mutex> lk(g_scan_mx);
+    if (best.ok) g_log_commit[guid] = LogCommit{ best.quest, best.act == GuideAct::Turnin };
     LogPickCache& c = g_log_pick[guid];
     c.at_ms = c.used_ms = now_ms;
     c.sig = sig;
@@ -1958,6 +2075,62 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
         if (!IsQuestTargetObject(s, go->GetEntry()) && !std::binary_search(wanted_go.begin(), wanted_go.end(), go->GetEntry())) return false;
         return go->ActivateToQuest(p);   // not lootable / usable for this character's quests right now
     };
+    // Scoon 2026-12-13: the committed target first (see EngageState). Kept, with the watchdog, until done or blacklisted.
+    {
+        EngageState st;
+        bool have = false;
+        {
+            std::lock_guard<std::mutex> lk(g_scan_mx);
+            auto it = g_engage.find(guid);
+            if (it != g_engage.end()) { st = it->second; have = true; }
+            if (have && !st.target.IsEmpty() && EngageBlacklistedLocked(guid, st.target, now_ms)) st.target.Clear();
+        }
+        if (have && !st.target.IsEmpty() && st.quest == out.quest && st.map == map_id)
+        {
+            Creature const* cc = st.is_go ? nullptr : ObjectAccessor::GetCreature(*p, st.target);
+            GameObject const* cg = st.is_go ? p->GetMap()->GetGameObject(st.target) : nullptr;
+            WorldObject const* t = cc ? static_cast<WorldObject const*>(cc) : static_cast<WorldObject const*>(cg);
+            bool const valid = t && p->GetExactDist2d(t) <= 200.f && (cc ? creature_ok(cc) : object_ok(cg));
+            if (valid)
+            {
+                float const d = p->GetExactDist2d(t);
+                bool const busy = p->IsInCombat() || out.rest_first || p->IsNonMeleeSpellCast(false) || p->HasUnitState(UNIT_STATE_CASTING)
+                               || p->IsSitState();
+                if (busy || d < st.best - 3.f) { st.best = std::min(st.best, d); st.progress_ms = now_ms; }
+                char const* stall = nullptr;
+                if (!busy && getMSTimeDiff(st.progress_ms, now_ms) > kEngageStallMs) stall = "no progress toward it for 15 s";
+                float const reach = cc ? 8.f : 5.f;
+                if (d <= reach && !(cc && cc->IsInCombat()) && !p->IsInCombat())
+                {
+                    if (!st.inrange_ms) st.inrange_ms = now_ms;
+                    else if (getMSTimeDiff(st.inrange_ms, now_ms) > (cc ? kEngagePullMs : 15000u))
+                        stall = cc ? "in reach 10 s and it never came" : "at it 15 s and it was not used";
+                }
+                else st.inrange_ms = 0;
+                if (stall)
+                    EngageBlacklist(p, st.target, st.entry, now_ms, stall);   // falls through to a new pick below
+                else
+                {
+                    if (cc)
+                    {
+                        out.qt_guid = st.target; out.qt_entry = st.entry;
+                        out.qt_x = cc->GetPositionX(); out.qt_y = cc->GetPositionY(); out.qt_z = cc->GetPositionZ();
+                    }
+                    else
+                    {
+                        out.qo_guid = st.target; out.qo_entry = st.entry;
+                        out.qo_x = cg->GetPositionX(); out.qo_y = cg->GetPositionY(); out.qo_z = cg->GetPositionZ();
+                    }
+                    std::lock_guard<std::mutex> lk(g_scan_mx);
+                    g_engage[guid] = st;
+                    return;
+                }
+            }
+            std::lock_guard<std::mutex> lk(g_scan_mx);   // done (dead, looted, used) or blacklisted: the next pick is a fresh scan
+            g_engage[guid].target.Clear();
+            g_mob_scan.erase(guid);
+        }
+    }
     {
         MobScanCache c;
         bool have = false;
@@ -2038,20 +2211,40 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
             if (!creature_ok(c)) continue;
             cands.push_back({ c, p->GetExactDist2d(c) + (c->GetLevel() > p->GetLevel() ? 15.f * (c->GetLevel() - p->GetLevel()) : 0.f) });
         }
-        std::stable_sort(cands.begin(), cands.end(), [](Cand const& a, Cand const& b) { return a.base < b.base; });
-        Creature const* best = nullptr;
-        float bd = 0.f;
-        for (Cand const& cd : cands)
         {
-            if (best && cd.base >= bd) break;
+            std::lock_guard<std::mutex> lk(g_scan_mx);   // Scoon 2026-12-13: blacklisted ones (unreachable, never came) are not candidates
+            cands.erase(std::remove_if(cands.begin(), cands.end(), [&](Cand const& cd) { return EngageBlacklistedLocked(guid, cd.c->GetGUID(), now_ms); }),
+                        cands.end());
+        }
+        for (Cand& cd : cands)
+        {
             uint32 pack = 0;
             for (Creature const* o : idle_hostile)
                 if (o != cd.c && o->GetExactDist2dSq(cd.c) <= 10.f * 10.f)
                     ++pack;
-            float d = cd.base + 60.f * pack;
-            if (pack >= 3) d += 1000.f;
-            if (near_death(cd.c->GetPositionX(), cd.c->GetPositionY())) d += 2000.f;   // Scoon 2026-12-13: what killed it: only when nothing else
-            if (!best || d < bd) { best = cd.c; bd = d; }
+            cd.base += 60.f * pack;
+            if (pack >= 3) cd.base += 1000.f;
+            if (near_death(cd.c->GetPositionX(), cd.c->GetPositionY())) cd.base += 2000.f;   // Scoon 2026-12-13: what killed it: only when nothing else
+        }
+        std::stable_sort(cands.begin(), cands.end(), [](Cand const& a, Cand const& b) { return a.base < b.base; });
+        // Scoon 2026-12-13: the best three by score are checked on the navmesh, in order; the first reachable one is the pick. An
+        // unreachable one is blacklisted (so the next scans don't try it again).
+        Creature const* best = nullptr;
+        int checks = 0;
+        for (Cand const& cd : cands)
+        {
+            if (checks >= 3) break;
+            ++checks;
+            if (Reachable(p, cd.c->GetPositionX(), cd.c->GetPositionY(), cd.c->GetPositionZ())) { best = cd.c; break; }
+            EngageBlacklist(p, cd.c->GetGUID(), cd.c->GetEntry(), now_ms, "no path on the navmesh (cliff, ledge, walled in)");
+        }
+        if (best)
+        {
+            std::lock_guard<std::mutex> lk(g_scan_mx);
+            EngageState& st = g_engage[guid];
+            st = EngageState{};
+            st.quest = out.quest; st.map = map_id; st.target = best->GetGUID(); st.is_go = false; st.entry = best->GetEntry();
+            st.picked_ms = st.progress_ms = now_ms; st.best = p->GetExactDist2d(best);
         }
         if (best)
         {
@@ -2065,13 +2258,32 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
         Trinity::AllWorldObjectsInRange chk(p, 200.f);
         Trinity::GameObjectListSearcher<Trinity::AllWorldObjectsInRange> searcher(p, found, chk);
         Cell::VisitAllObjects(p, searcher, 200.f);
-        GameObject const* best = nullptr;
-        float bd = 0.f;
+        std::vector<std::pair<float, GameObject const*>> gos;
         for (GameObject const* go : found)
         {
             if (!object_ok(go)) continue;
-            float const d = p->GetExactDist2dSq(go);
-            if (!best || d < bd) { best = go; bd = d; }
+            {
+                std::lock_guard<std::mutex> lk(g_scan_mx);
+                if (EngageBlacklistedLocked(guid, go->GetGUID(), now_ms)) continue;
+            }
+            gos.emplace_back(p->GetExactDist2dSq(go), go);
+        }
+        std::sort(gos.begin(), gos.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+        GameObject const* best = nullptr;
+        for (size_t k = 0; k < gos.size() && k < 2; ++k)
+        {
+            GameObject const* go = gos[k].second;
+            if (Reachable(p, go->GetPositionX(), go->GetPositionY(), go->GetPositionZ())) { best = go; break; }
+            EngageBlacklist(p, go->GetGUID(), go->GetEntry(), now_ms, "no path on the navmesh (cliff, ledge, walled in)");
+        }
+        // A quest mob is committed first (the rules fight before they loot); an object only when there's no mob.
+        if (best && out.qt_guid.IsEmpty())
+        {
+            std::lock_guard<std::mutex> lk(g_scan_mx);
+            EngageState& st = g_engage[guid];
+            st = EngageState{};
+            st.quest = out.quest; st.map = map_id; st.target = best->GetGUID(); st.is_go = true; st.entry = best->GetEntry();
+            st.picked_ms = st.progress_ms = now_ms; st.best = p->GetExactDist2d(best);
         }
         if (best)
         {
@@ -2084,23 +2296,47 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
 
     // 2. The nearest spawn point of a wanted creature or object on this map not searched lately (where Questie would pin it).
     uint32 const now = uint32(GameTime::GetGameTime());
-    std::lock_guard<std::mutex> lk(g_spawn_mx);
-    float sd = 0.f;
-    auto consider = [&](std::vector<std::array<float, 7>> const& spawns, uint32 e)
+    // Scoon 2026-12-13: the nearest few unsearched spawn points, then checked on the navmesh in order: a spot the bot can't walk to
+    // (other side of a cliff, inside rock) is marked searched at once instead of being walked at until the 45 s no-progress check.
+    struct SpawnCand { float ds; float x, y, z; uint32 e; };
+    std::vector<SpawnCand> sc;
     {
-        for (auto const& sp : spawns)
+        std::lock_guard<std::mutex> lk(g_spawn_mx);
+        auto consider = [&](std::vector<std::array<float, 7>> const& spawns, uint32 e)
         {
-            if (uint32(sp[0]) != map_id || !SpawnPhaseOk(p, sp)) continue;
-            if (Searched(guid, sp[1], sp[2], now)) continue;
-            float const d = p->GetExactDist2dSq(sp[1], sp[2]);
-            if (d > 1500.f * 1500.f) continue;   // the other end of the continent is not this goal's camp
-            float ds = d;
-            if (near_death(sp[1], sp[2])) ds += 3000.f * 3000.f;   // Scoon 2026-12-13: the death spot's camp after every other one
-            if (!out.qs_set || ds < sd) { out.qs_set = true; sd = ds; out.qs_x = sp[1]; out.qs_y = sp[2]; out.qs_z = sp[3]; out.qs_entry = e; }
+            for (auto const& sp : spawns)
+            {
+                if (uint32(sp[0]) != map_id || !SpawnPhaseOk(p, sp)) continue;
+                if (Searched(guid, sp[1], sp[2], now)) continue;
+                float const d = p->GetExactDist2dSq(sp[1], sp[2]);
+                if (d > 1500.f * 1500.f) continue;   // the other end of the continent is not this goal's camp
+                float ds = d;
+                if (near_death(sp[1], sp[2])) ds += 3000.f * 3000.f;   // Scoon 2026-12-13: the death spot's camp after every other one
+                sc.push_back({ ds, sp[1], sp[2], sp[3], e });
+            }
+        };
+        for (uint32 e : wanted) consider(SpawnsOf(e), e);
+        for (uint32 e : wanted_go) consider(GoSpawnsOf(e), e);
+    }
+    std::sort(sc.begin(), sc.end(), [](SpawnCand const& a, SpawnCand const& b) { return a.ds < b.ds; });
+    int checks = 0;
+    for (SpawnCand const& cd : sc)
+    {
+        if (checks >= 3) break;
+        bool dup = false;   // a spot within 30 y of one already rejected this scan: same ledge
+        for (SpawnCand const* q = sc.data(); q != &cd; ++q)
+            if ((q->x - cd.x) * (q->x - cd.x) + (q->y - cd.y) * (q->y - cd.y) < 30.f * 30.f) { dup = true; break; }
+        if (dup) continue;
+        ++checks;
+        if (Reachable(p, cd.x, cd.y, cd.z))
+        {
+            out.qs_set = true; out.qs_x = cd.x; out.qs_y = cd.y; out.qs_z = cd.z; out.qs_entry = cd.e;
+            return;
         }
-    };
-    for (uint32 e : wanted) consider(SpawnsOf(e), e);
-    for (uint32 e : wanted_go) consider(GoSpawnsOf(e), e);
+        TC_LOG_INFO("playerbot.v2", "[guide_engage] {} spawn point ({:.0f},{:.0f}) of {} has no path: marked searched", p->GetName(), cd.x, cd.y, cd.e);
+        std::lock_guard<std::mutex> lk(g_spawn_mx);
+        g_searched[guid].push_back({ std::array<float, 2>{ cd.x, cd.y }, now + 180 });
+    }
 }
 
 // Scoon 2026-12-13: guide cost per snapshot (BuildView, LogPick, FindQuestMobs), logged at most once a minute per bot with the

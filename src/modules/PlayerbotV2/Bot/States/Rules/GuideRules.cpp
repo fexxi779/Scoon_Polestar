@@ -605,6 +605,7 @@ bool GuideFollowFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
                 if (recent_active && u.guid == recent) continue;   // the engage that was just refused
                 if (!Guide::IsQuestTargetMob(s.raw(), u.entry)) continue;
                 if (GuideDestSkipped(s.guid().GetCounter(), u.x, u.y, now)) continue;   // its spot proved unreachable
+                if (Guide::EngageBlacklisted(s.guid().GetCounter(), u.guid)) continue;   // Scoon 2026-12-13: no path / never came
                 float const d = (u.x - bx) * (u.x - bx) + (u.y - by) * (u.y - by);
                 if (d < target_d) { target_d = d; target = &u; }
             }
@@ -652,7 +653,12 @@ bool GuideFollowFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView cons
             if (!v.qt_guid.IsEmpty() && !GuideDestSkipped(s.guid().GetCounter(), v.qt_x, v.qt_y, now))
             {
                 float const d = std::sqrt((v.qt_x - bx) * (v.qt_x - bx) + (v.qt_y - by) * (v.qt_y - by));
-                if (d <= 30.f)
+                // Scoon 2026-12-13: walk into the class's pull reach first. A melee bot "attacked" from 28 y and stood there: the attack
+                // only names the victim, nothing walked it in, and the mob never noticed it.
+                uint8 const cls = s.cls();
+                float const reach = (cls == CLASS_WARRIOR || cls == CLASS_ROGUE || cls == CLASS_PALADIN || cls == CLASS_DEATH_KNIGHT) ? 5.f
+                                  : cls == CLASS_HUNTER ? 30.f : 26.f;
+                if (d <= reach)
                 {
                     if (!emit.start_attack(v.qt_guid)) return true;
                     ai.note_engage(v.qt_guid, now);
