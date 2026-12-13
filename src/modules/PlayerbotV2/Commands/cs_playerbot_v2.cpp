@@ -55,6 +55,7 @@
 #include "HireHooks.h"       // hired bots (Hire/ module): asked only through Fleet::Hiring()
 #include "Bot/Guide/GuideFollower.h"   // .playerbot self guide (Scoon's Polestar patch)
 #include "Bot/World/ZonePicker.h"     // VanillaLevelPlaces: .playerbot self quest (Scoon's Polestar patch)
+#include "Bot/Guide/CraftMode.h"       // .playerbot self craft (Scoon)
 #include <cstdlib>                    // std::strtoul: .playerbot self quest until
 #include "Creator/BotCreatorService.h"   // ForeverBot Creator: .bot create / namecheck / rename / surname / appearance / randomize
 #include "Bot/ClassTables.h"
@@ -777,6 +778,7 @@ public:
             { "list",          HandleList,          rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
             { "count",         HandleCount,         rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
             { "login",         HandleLogin,         rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
+            { "selfplay",      HandleSelfPlay,      rbac::RBAC_PERM_COMMAND_GM, Console::Yes },   // Scoon: headless self-play
             { "logout",        HandleLogout,        rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
             { "hold",          HandleHold,          rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
             { "loginall",      HandleLoginAll,      rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
@@ -2929,6 +2931,23 @@ public:
                                  target_name.c_str());
         return true;
     }
+
+    // Scoon 2026-12-06: `.playerbot selfplay <name> [off]` - play a character with the self-bot logic and no client (console / SOAP).
+    static bool HandleSelfPlay(ChatHandler* handler, Tail args)
+    {
+        if (!Playerbot::Services::Initialized()) { handler->SendSysMessage("PlayerbotV2 not initialized."); return false; }
+        std::string a(args);
+        while (!a.empty() && a.back() == ' ') a.pop_back();
+        bool off = false;
+        if (a.size() > 4 && (a.compare(a.size() - 4, 4, " off") == 0 || a.compare(a.size() - 4, 4, " OFF") == 0))
+        { off = true; a.resize(a.size() - 4); }
+        while (!a.empty() && a.back() == ' ') a.pop_back();
+        if (a.empty()) { handler->SendSysMessage("Usage: .playerbot selfplay <character> [off]"); return false; }
+        std::string const line = off ? Playerbot::Guide::SelfPlayStop(a) : Playerbot::Guide::SelfPlayStart(a);
+        handler->SendSysMessage(line.c_str());
+        return true;
+    }
+
 
     static bool HandleLogout(ChatHandler* handler, std::string const& target_name)
     {
@@ -9646,8 +9665,18 @@ public:
         while (!mode.empty() && mode.front() == ' ') mode.erase(mode.begin());
         std::string const first = mode.substr(0, mode.find(' '));
         if (first != "go" && first != "start" && first != "stop" && first != "hold" && first != "guide" && first != "quest"
-            && first != "announce")
+            && first != "announce" && first != "craft")
             return false;
+        // Scoon 2026-12-02: `.playerbot self craft <profession> | off | status` - craft mode, profession levelling (Bot/Guide/CraftMode).
+        if (first == "craft")
+        {
+            std::string sub = mode.size() > 6 ? mode.substr(6) : std::string();
+            while (!sub.empty() && sub.front() == ' ') sub.erase(sub.begin());
+            if (sub.empty() || sub == "status") handler->SendSysMessage(Playerbot::Craft::Status(me));
+            else if (sub == "off") { Playerbot::Craft::Off(me->GetGUID().GetCounter()); handler->SendSysMessage("Craft: off."); }
+            else handler->SendSysMessage(Playerbot::Craft::Set(me, sub));
+            return true;
+        }
 
         uint64 const guid = me->GetGUID().GetCounter();
         bool const is_attached = SC::Query(me).attached;

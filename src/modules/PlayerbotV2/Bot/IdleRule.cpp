@@ -9,14 +9,40 @@
 #include "Group/GroupSnapshot.h"
 
 #include <algorithm>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include "Log.h"   // TC_LOG_ERROR
 #include "Services.h"
-#include "Guide/GuideFollower.h"   // self-bot announcements (Scoon's Polestar patch)
+#include "Bot/BotRegistry.h"
+#include "Bot/Guide/GuideFollower.h"   // self-bot announcements (Scoon's Polestar patch)
 #include "Util/ConfigReader.h"
 
 namespace Playerbot {
+
+// Scoon 2026-12-02: the native rules a self bot keeps while its guide owns it (IdleRule tick). Name-based on purpose: a rule Karrz adds
+// later stays off under the guide until it is put here.
+static bool GuideAllowsNative(std::string_view n, bool vendor_ok)
+{
+    auto pre = [&](char const* p) { return n.starts_with(p); };
+    if (n == "idle:guide_follow") return true;
+    if (pre("idle:loot_") || pre("idle:ooc_") || pre("idle:classic_") || pre("idle:pet") || pre("idle:equip_") || pre("idle:gather")
+        || pre("idle:apply_") || pre("idle:starter_") || pre("idle:flee_") || pre("idle:elevator_"))
+        return true;
+    static constexpr std::string_view keep[] = {
+        "idle:auto_equip", "idle:self_buff", "idle:always_buff", "idle:conjured_item", "idle:cannibalize", "idle:ic_potion",
+        "idle:assist_pet", "idle:follow_pull_threat",
+        "idle:quest_accept", "idle:quest_auto_accept", "idle:quest_turnin", "idle:quest_start_item",
+        "idle:watchdog_escape", "idle:leave_water", "idle:water_escape", "idle:surface_to_breathe", "idle:swim_stuck",
+        "idle:leave_death_hotspot", "idle:res_sick_wait", "idle:transport_ride", "idle:on_transport_wait",
+    };
+    for (std::string_view k : keep) if (n == k) return true;
+    if (vendor_ok && (n == "idle:vendor_visit" || n == "idle:walk_to_known_vendor" || n == "idle:legacy_vendor_dispatch"
+                      || n == "idle:bags_full_recover" || n == "idle:critical_repair"))
+        return true;
+    return false;
+}
+
 
 void IdleRuleRegistry::register_rule(IdleRule r)
 {
@@ -99,23 +125,96 @@ std::string_view IdleRuleRegistry::tick(BotSnapshotView const& s, BotAI& ai,
     // Self bot ('.playerbot self on': a person's own character) without `.playerbot self quest on` or a Polestar guide: it fights,
     // heals, buffs, loots and keeps up with its group, but goes nowhere on its own - no questing, grinding, travel, vendor, mail,
     // hearth or rejoin runs (Scoon's Polestar patch, 2026-11-30: a level 60 self bot left the raid, hearthed and quested in a starter zone).
+    // Scoon 2026-12-02: craft mode is crafting or walking to its station (Guide/CraftMode): no idle rule moves the bot off mid-cast.
+    if (s.raw().self_bot && s.raw().self_crafting)
+        return {};
     bool const self_bot_held = s.raw().self_bot && !s.raw().self_roam && !s.raw().guide.active;
     bool const self_bot_grinds_not = s.raw().self_bot && !self_bot_held && s.raw().guide.act != GuideAct::Grind
                                      && !s.raw().quest_log.quests.empty();
     // Scoon 2026-12-01: a self bot whose Polestar guide is steering (not a grind step, not finished) goes only where the guide sends it:
     // the native hub / objective walkers pulled a level 1 Coldridge dwarf toward Kharanos before the guide ever walked it to its first
     // quest giver. In-range accepts and turn-ins (idle:quest_accept / quest_turnin) still run.
-    bool const self_guide_steers = s.raw().self_bot && s.raw().guide.active && !s.raw().guide.allow_native
+    // Scoon 2026-12-01: a self bot's loot timer (12 s per corpse, then given up) runs on while it fights an add that came mid-loot,
+    // so corpses with gold and items on them were left. After a break in the idle ticks (a fight), the queued corpses get a fresh
+    // 12 s.
+    if (s.raw().self_bot && Services::Initialized())
+    {
+        static std::mutex gap_mx;
+        static std::unordered_map<uint64, uint32> last_idle;
+        bool gap = false;
+        {
+            std::lock_guard<std::mutex> lk(gap_mx);
+            uint32& t = last_idle[uint64(s.bot_id())];
+            gap = t && now_ms - t > 1500u;
+            t = now_ms | 1u;
+        }
+        if (gap)
+            Services::Registry().with_loot(s.bot_id(), [&](std::deque<ObjectGuid>& q)
+            {
+                for (ObjectGuid const& c : q) ai.clear_loot_corpse_seen(c.GetCounter());
+            });
+    }
+    // Bags full / gear breaking: the guide stands aside (its gate) and the native rules, the vendor walk among them, run.
+    bool const self_vendor_yield = s.raw().self_bot
+                                   && Guide::VendorYield(s.guid().GetCounter(), false, now_ms)   /* Scoon 2026-12-13: the guide runs its own vendor errand */;
+    GuideAct const gact = s.raw().guide.act;
+    bool const self_guide_owns = s.raw().self_bot && s.raw().guide.active && !s.raw().guide.allow_native
+                                 && gact != GuideAct::Grind && gact != GuideAct::None;
+    bool const guide_town_act = gact == GuideAct::Accept || gact == GuideAct::Turnin || gact == GuideAct::Train || gact == GuideAct::Buy
+                                || gact == GuideAct::SetHome || gact == GuideAct::GetFp;
+    // Scoon 2026-12-13: the guide's own vendor run is a Buy step too, but Karrz's vendor walks must not run alongside it.
+    bool const guide_town_act_native = guide_town_act && !s.raw().guide.vendor_errand;
+    bool const self_guide_steers = s.raw().self_bot && !self_vendor_yield
+                                   && s.raw().guide.active && !s.raw().guide.allow_native
                                    && s.raw().guide.act != GuideAct::Grind && s.raw().guide.act != GuideAct::None;
+    // Scoon 2026-12-01: while its guide steers, a self bot looks for gear upgrades (quest rewards, drops) every 10 s ahead of the
+    // guide: idle:equip_upgrade (priority 600) sits under the guide (699), which fires every tick, so it never ran.
+    // Scoon 2026-12-02: herbs and veins on the way. While the guide works a camp or walks to a spot (not on a town step), the native
+    // gather rules (idle:gather in reach, idle:gather_detour ~12 y off the path) get a look ahead of the guide every tick, so a
+    // character with Herbalism / Mining picks the nodes it passes (it walked past them: the guide outranks them and fires every tick).
+    // Skinning its own kills already runs in the loot drain, which the guide yields to.
+    if (self_guide_steers && min_priority < 699
+        && (s.raw().guide.act == GuideAct::Work || s.raw().guide.act == GuideAct::Goto))
+        for (auto const& r : rules_)
+            if ((r.name == "idle:gather" || r.name == "idle:gather_detour") && r.gate(s, ai, g, now_ms) && r.fire && r.fire(s, ai, g, emit, now_ms))
+                return r.name;
+    if (self_guide_steers && min_priority < 699)
+    {
+        static std::mutex eq_mx;
+        static std::unordered_map<uint64, uint32> eq_next;
+        bool due = false;
+        {
+            std::lock_guard<std::mutex> lk(eq_mx);
+            uint32& t = eq_next[uint64(s.bot_id())];
+            if (!t || int32(now_ms - t) >= 0) { due = true; t = (now_ms + 10000u) | 1u; }
+        }
+        if (due)
+            for (auto const& r : rules_)
+                if (r.name == "idle:equip_upgrade" || r.name == "idle:equip_bag_upgrade")   // gear, and bags it bought
+                {
+                    if (r.gate(s, ai, g, now_ms) && r.fire && r.fire(s, ai, g, emit, now_ms))
+                    {
+                        std::lock_guard<std::mutex> lk(eq_mx);
+                        eq_next[uint64(s.bot_id())] = (now_ms + 1500u) | 1u;   // more pieces to put on: look again soon
+                        return r.name;
+                    }
+                }
+    }
     // A self bot's player keeps some of the play for himself (SelfControl.h): the rules that need one of those features do not run.
     SelfControl::Mask const self_features = ai.self_features();
     for (size_t ri = 0; ri < rules_.size(); ++ri)
     {
         auto const& r = rules_[ri];
         if (r.priority < min_priority) break;   // rules_ sorted desc — bail early
-        if (self_guide_steers && (r.name == "idle:walk_to_known_hub" || r.name == "idle:wander_to_quest_hub" || r.name == "idle:pursue_quest_goal"
-                                  || r.name == "idle:far_same_map_travel" || r.name == "idle:grind_roam" || r.name == "idle:quest_site_share"))
-            continue;
+        // HonorBuddy style: the guide is the one driver. The native quest cascade (it walks to quest mobs, enders, hubs and fights
+        // what is in reach) is off, and vendor / repair walks wait for a town step (accept, turn-in, trainer, inn, flight master),
+        // so the bot never leaves a cave half way for a vendor. Combat, loot, rest and in-range accept / turn-in still run.
+        // Scoon 2026-12-02: the guide owns the bot. While a guide is on (and not finished / grinding), Karrz's own rules run only if
+        // they are on the list below (GuideAllowsNative): fighting back, loot, eat / drink / bandage, buffs, poisons and conjures,
+        // pets, gear and talents, herbs and ore, quest pick-up / hand-in in reach, and getting out of water, lava or a stuck spot.
+        // Everything else (questing, hubs, grinding spots, bag runs, capital trips, mail, AH, guild, ambient walks) is off. Vendor
+        // and repair walks run only on a town step or in the 3 minute bags / repair window (VendorYield).
+        if (self_guide_owns && !GuideAllowsNative(r.name, self_vendor_yield || guide_town_act_native)) continue;
         if (!r.enabled) continue;
         if (!r.gate)    continue;
         if (r.self_need && (r.self_need & self_features) != r.self_need) continue;
@@ -148,7 +247,10 @@ std::string_view IdleRuleRegistry::tick(BotSnapshotView const& s, BotAI& ai,
         // Per-rule gate-throttle, kept per bot: a rule with min_interval_ms > 0 is looked at by a given bot no more than once per interval
         // (low-urgency rules such as mail, calendar, auction and charter do not need every tick). The first look is spread over the
         // interval by a hash of bot and rule, so a fleet does not look in the same second.
-        if (r.throttle_slot >= 0)
+        // Scoon 2026-12-01: the guide of a self bot it steers is looked at every tick, not once per 700 ms: on the ticks between, the
+        // lower rules (quest cascade, vendor walk) sent the bot elsewhere and the guide pulled it back - the back and forth.
+        // move_to dedups a repeated destination, so this does not restart the walk.
+        if (r.throttle_slot >= 0 && !(self_guide_steers && r.name == "idle:guide_follow"))
         {
             uint32& next = ai.gate_next_ms(size_t(r.throttle_slot), throttled_);
             if (next == 0)

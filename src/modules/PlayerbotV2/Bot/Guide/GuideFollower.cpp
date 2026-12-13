@@ -2,6 +2,7 @@
 
 #include "Bot/Guide/GuideFollower.h"
 #include "Bot/Guide/GuideView.h"
+#include "Bot/Guide/CraftMode.h"
 
 #include "DatabaseEnv.h"
 #include "DB2Stores.h"
@@ -11,6 +12,9 @@
 #include "Map.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "ItemTemplate.h"
+#include "SpellInfo.h"
+#include "SpellMgr.h"
 #include "QuestDef.h"
 #include "ReputationMgr.h"
 #include "SharedDefines.h"
@@ -19,16 +23,32 @@
 #include "Timer.h"
 #include "Chat.h"
 #include "Group.h"
+#include "Creature.h"
+#include "GridNotifiersImpl.h"
+#include "GridNotifiers.h"
+#include "CellImpl.h"
+#include "Cell.h"
+#include "Trainer.h"
+#include "Item.h"
+#include "Services.h"
+#include "Fleet/OwnerRegistry.h"
+#include "Api/BotTradeShop.h"
 #include "Api/BotLanguage.h"
 #include "Bot/BotSnapshot.h"
 #include "Bot/QuestObjectiveLocations.h"   // QuestItemDropsFrom* (quest targets)
 #include "QuestDef.h"
 #include "WorldSession.h"
+#include "CharacterCache.h"
+#include "ObjectAccessor.h"
+#include "Config.h"
+#include "Fleet/BotIdentityRegistry.h"
+#include "Session/BotSessionMgr.h"
 #include "Errors.h"   // rapidjson's RAPIDJSON_ASSERT is WPAssert in this tree
 #include <rapidjson/document.h>
 
 #include <algorithm>
 #include <array>
+#include <list>
 #include <cmath>
 #include <cstdlib>
 #include <mutex>
@@ -41,7 +61,7 @@ namespace Playerbot::Guide {
 
 namespace {
 
-enum class GT : uint8 { Accept, Turnin, Work, Goto, Train, GetFp, Fly, SetHome, Abandon, Level, Skip };
+enum class GT : uint8 { Accept, Turnin, Work, Goto, Train, GetFp, Fly, SetHome, Abandon, Level, Skip, Buy };
 
 enum class CK : uint8 { OnQuest, Complete, TurnedIn, Has, Level, Money, Skill, Knows, Taxi, Zone, Subzone, Rep, Done,
                         Available, Never, Always };
@@ -119,6 +139,18 @@ std::mutex g_mx;
 bool g_loaded = false, g_ok = false;
 std::unordered_map<std::string, GuideDef> g_guides;
 std::unordered_map<uint64, Progress> g_prog;
+// Scoon 2026-12-13: quests whose goal was given up (timed out, no mob seen, nobody there), per character: quest -> until (game s).
+// The rewind below leaves them alone until then, so a give-up and a rewind don't take turns.
+std::unordered_map<uint64, std::unordered_map<uint32, uint32>> g_gaveup;
+std::unordered_map<uint64, uint32> g_rewind_at;   // last rewind check (game s)
+void NoteGaveUp(uint64 guid, uint32 quest, uint32 now) { if (quest) g_gaveup[guid][quest] = now + 1200; }
+bool GaveUp(uint64 guid, uint32 quest, uint32 now)
+{
+    auto it = g_gaveup.find(guid);
+    if (it == g_gaveup.end()) return false;
+    auto q = it->second.find(quest);
+    return q != it->second.end() && now < q->second;
+}
 
 uint32 ClassMask(rapidjson::Value const& arr)
 {
@@ -222,7 +254,8 @@ GT TypeOf(std::string_view t)
     if (t == "sethome") return GT::SetHome;
     if (t == "abandon") return GT::Abandon;
     if (t == "level") return GT::Level;
-    return GT::Skip;   // note, vendor, buy, auction, die, emote ...
+    if (t == "buy") return GT::Buy;    // Scoon 2026-12-01: quest materials from a vendor (Rhapsody Malt for Beer Basted Boar Ribs)
+    return GT::Skip;   // note, vendor, auction, die, emote ...
 }
 
 // ---- map coordinates ----
@@ -641,12 +674,32 @@ bool GoalDone(Player const* p, Goal const& g, bool marked)
             // Gone gray for this character (no XP worth the walk): skipped, with its kill / turn-in goals (they see the quest
             // missing from the log). Class quests (goal filtered to classes) are always done: they give the class spells and pets.
             if (g.qlvl && !g.only.class_mask && g.qlvl <= Trinity::XP::GetGrayLevel(uint8(p->GetLevel()))) return true;
+            // Scoon 2026-12-01: quests a solo character can't do are skipped, with their kill / turn-in goals: dungeon (81), raid (62)
+            // and escort (84) quests always, group / elite quests (QuestInfo 1, or more than one suggested player) unless the
+            // character's group (companions count) is at least that big.
+            {
+                uint32 const info = qt->GetQuestInfoID();
+                if (info == 62 || info == 81 || info == 84) return true;
+                uint32 const need = std::max<uint32>(qt->GetSuggestedPlayers(), info == 1 ? 3u : 1u);
+                uint32 const have = p->GetGroup() ? p->GetGroup()->GetMembersCount() : 1u;
+                if (need > 1 && have < need) return true;
+            }
+            // Scoon 2026-12-01: up to 3 levels short of the quest: not done - the view grinds until the level is there (was: skipped).
+            if (!p->SatisfyQuestMinLevel(qt, false))
+            {
+                int32 const min_level = qt->GetClassicMinLevel();
+                return !(min_level > 0 && min_level - int32(p->GetLevel()) <= 3);
+            }
             return !p->CanTakeQuest(qt, false);
         }
         case GT::Turnin:
             return p->IsQuestRewarded(g.quest) || p->GetQuestStatus(g.quest) == QUEST_STATUS_NONE || p->GetQuestStatus(g.quest) == QUEST_STATUS_FAILED;
         case GT::Work:
         {
+            // Scoon 2026-12-01: a "use" goal with no quest is done when idle:guide_follow used the item (it marks the goal), or when
+            // the character doesn't have the item to use.
+            if (!g.quest && g.t == "use")
+                return !g.item || p->GetItemCount(g.item, false) == 0;
             if (!g.quest)
                 return !g.item || p->GetItemCount(g.item, false) >= std::max<uint32>(1, g.count);
             QuestStatus const st = p->GetQuestStatus(g.quest);
@@ -667,6 +720,17 @@ bool GoalDone(Player const* p, Goal const& g, bool marked)
         case GT::SetHome: return g.area && p->m_homebindAreaId == g.area;
         case GT::Abandon: return p->GetQuestStatus(g.quest) == QUEST_STATUS_NONE;
         case GT::Level: return p->GetLevel() >= g.level;
+        case GT::Buy:
+        {
+            // Done when the bags hold enough, or the character can't pay for the rest, or there is no vendor to go to.
+            if (!g.item || !g.npc) return true;
+            uint32 const want = std::max<uint32>(1, g.count);
+            uint32 const have = p->GetItemCount(g.item, false);
+            if (have >= want) return true;
+            if (ItemTemplate const* it = sObjectMgr->GetItemTemplate(g.item))
+                if (uint64(it->GetBuyPrice()) * (want - have) > p->GetMoney()) return true;
+            return false;
+        }
         case GT::Skip: default: return true;
     }
 }
@@ -677,7 +741,7 @@ uint32 GoalTimeoutSec(GT t)
     {
         case GT::Accept: case GT::Turnin: return 6 * 60;
         case GT::Goto: return 12 * 60;
-        case GT::Train: case GT::GetFp: case GT::Fly: case GT::SetHome: return 5 * 60;
+        case GT::Train: case GT::GetFp: case GT::Fly: case GT::SetHome: case GT::Buy: return 5 * 60;
         case GT::Work: return 35 * 60;
         case GT::Level: return 120 * 60;
         default: return 60;
@@ -788,6 +852,11 @@ struct SelfState
     std::vector<uint32> zones;           // visited, in order
     uint32 bags_full_since = 0;
     uint32 pvp_noted = 0;                // game seconds of the last PvP stop (one per fight)
+    // Scoon 2026-12-02: a pause, not a stop. Deaths and a PvP attack pause questing; it comes back on its own after the pause.
+    uint32 pause_until = 0;              // game seconds; 0 = not paused
+    uint8 resume = 0;                    // what to turn back on: 1 roam (own questing), 2 guide
+    std::string pause_why;
+    uint32 bags_noted = 0;               // last "bags full" line
     // announcements
     uint8 announce = 1;
     std::string announce_key;
@@ -811,6 +880,7 @@ void SetRoam(uint64 guid, bool on)
     SelfState& s = g_self[guid];
     s.roam = on;
     if (!on) { s.until_level = 0; s.until_unix = 0; s.zone = 0; }
+    s.pause_until = 0; s.resume = 0;   // the player turned it on / off himself: no pause brings it back
 }
 
 bool RoamEnabled(uint64 guid)
@@ -883,6 +953,8 @@ void SelfSessionStart(Player const* p)
 
 std::string SelfSessionEnd(Player const* p)
 {
+    if (p) ::Playerbot::Craft::Off(p->GetGUID().GetCounter());
+    if (p && p->GetSession()) p->GetSession()->SetIdleLogoutBlocked(false);
     if (!p) return {};
     SelfState s;
     {
@@ -911,12 +983,38 @@ std::string SelfSessionEnd(Player const* p)
         money < 0 ? "-" : "+", am / 10000, (am / 100) % 100, am % 100, zones.empty() ? "-" : zones);
 }
 
+// Scoon 2026-12-06: headless self-play state (SelfPlayStart / SelfTick).
+namespace
+{
+std::mutex g_hs_mx;
+std::unordered_set<uint64> g_headless_self, g_headless_pending;
+}
+
 void SelfTick(Player* p)
 {
-    if (!p || !p->GetSession() || p->GetSession()->IsBot()) return;
+    if (!SelfDriven(p)) return;
     uint64 const guid = p->GetGUID().GetCounter();
     uint32 const now = uint32(GameTime::GetGameTime());
+    // Scoon 2026-12-06: a headless self-play character just in the world: start it as `.playerbot self go` does.
+    {
+        bool start = false;
+        {
+            std::lock_guard<std::mutex> lk(g_hs_mx);
+            start = g_headless_pending.erase(guid) != 0;
+        }
+        if (start)
+        {
+            SetRoam(guid, true);
+            std::string const g = Enable(p, "");
+            SelfSessionStart(p);
+            TC_LOG_INFO("playerbot.v2", "[selfplay] {} started: {}", p->GetName(), g);
+        }
+    }
+    // Scoon 2026-12-01: while it quests (roam or guide on), the client's 30 min idle logout is refused (WorldSession, core part of the
+    // patch): the character is busy, the player is just not touching the keyboard.
+    p->GetSession()->SetIdleLogoutBlocked(RoamEnabled(guid) || IsEnabled(guid));
     std::string stop;
+    uint8 resume_now = 0;
     {
         std::lock_guard<std::mutex> lk(g_roam_mx);
         SelfState& s = g_self[guid];
@@ -949,6 +1047,14 @@ void SelfTick(Player* p)
         bool const bags_full = p->GetFreeInventorySlotCount() == 0;
         if (!bags_full) s.bags_full_since = 0;
         else if (!s.bags_full_since) s.bags_full_since = now;
+        // A pause that ran out (alive, out of combat): turn questing back on as it was.
+        if (s.pause_until && now >= s.pause_until && p->IsAlive() && !p->IsInCombat())
+        {
+            s.pause_until = 0;
+            resume_now = s.resume;
+            s.resume = 0;
+            if (resume_now & 1) s.roam = true;
+        }
 
         // guards: only while it plays on its own (questing or a guide)
         bool const questing = s.roam || IsEnabled(guid);
@@ -958,19 +1064,30 @@ void SelfTick(Player* p)
             for (Unit* a : p->getAttackers())
                 if (a && a != p && a->GetTypeId() == TYPEID_PLAYER && a->ToPlayer()->GetSession() && !a->ToPlayer()->GetSession()->IsBot())
                 { pvp_attacker = a; break; }
+            // Scoon 2026-12-02: the limits the player set stop questing; deaths and a PvP attack only pause it (it tries again on its
+            // own), and full bags no longer stop it at all (the guide stands aside for a vendor trip, greys are thrown out).
             if (s.until_level && p->GetLevel() >= s.until_level)
                 stop = Trinity::StringFormat("reached level {}", uint32(s.until_level));
             else if (s.until_unix && now >= s.until_unix)
                 stop = "time is up";
             else if (s.recent_deaths.size() >= 3)
+            {
                 stop = "died 3 times in 10 minutes";
-            else if (s.bags_full_since && now - s.bags_full_since >= 600)
-                stop = "bags have been full for 10 minutes";
+                s.pause_until = now + 300; s.pause_why = "after 3 deaths";
+            }
             else if (pvp_attacker && now - s.pvp_noted > 120)
             {
                 s.pvp_noted = now;
-                stop = Trinity::StringFormat("attacked by player {} (PvP guard: it fights back, then holds)", pvp_attacker->GetName());
+                stop = Trinity::StringFormat("attacked by player {} (PvP guard: it fights back)", pvp_attacker->GetName());
+                s.pause_until = now + 120; s.pause_why = "after the PvP fight";
             }
+            if (s.bags_full_since && now - s.bags_full_since >= 600 && (!s.bags_noted || now - s.bags_noted >= 600))
+            {
+                s.bags_noted = now;
+                TC_LOG_INFO("playerbot.v2", "[self_bags] {} bags full for 10 min: vendor trip", p->GetName());
+            }
+            if (!stop.empty() && s.pause_until)
+                s.resume = uint8((s.roam ? 1 : 0) | (IsEnabled(guid) ? 2 : 0));
             if (!stop.empty())
             {
                 s.roam = false;
@@ -980,6 +1097,180 @@ void SelfTick(Player* p)
             }
         }
     }
+    // Scoon 2026-12-01 (overnight check 2): bags full in the field. A player throws out his cheapest grey junk to keep looting and to
+    // take a quest that hands him an item; the self bot sat at full bags (quest 320 refused 12x for no room) until the 10 minute
+    // bags-full stop. While it quests, with no free slot: destroy the poor-quality (grey) stack worth the least at a vendor, one every
+    // 10 s. Greys only, never quest items.
+    if ((RoamEnabled(guid) || IsEnabled(guid)) && p->IsAlive() && !p->IsInCombat() && p->GetFreeInventorySlotCount() == 0)   // last resort: greys are sold on a vendor run first
+    {
+        static std::unordered_map<uint64, uint32> junk_next;   // world thread only
+        uint32& jn = junk_next[guid];
+        if (!jn || now >= jn)
+        {
+            jn = now + 10;
+            Item* worst = nullptr;
+            uint64 worst_value = ~uint64(0);
+            p->ForEachItem(ItemSearchLocation::Inventory, [&](Item* it)
+            {
+                ItemTemplate const* t = it->GetTemplate();
+                if (t && t->GetQuality() == ITEM_QUALITY_POOR && t->GetStartQuest() == 0 && t->GetBonding() != BIND_QUEST)
+                {
+                    uint64 const value = uint64(t->GetSellPrice()) * it->GetCount();
+                    if (value < worst_value) { worst_value = value; worst = it; }
+                }
+                return ItemSearchCallbackResult::Continue;
+            });
+            if (worst)
+            {
+                std::string const name = worst->GetTemplate()->GetName(DEFAULT_LOCALE);
+                uint32 const cnt = worst->GetCount();
+                TC_LOG_INFO("playerbot.v2", "[self_junk] {} bags full: destroys {} x{} ({} copper)", p->GetName(), name, cnt, worst_value);
+                ChatHandler(p->GetSession()).SendSysMessage(Trinity::StringFormat("Self-bot: bags full, threw out {} x{} (grey).", name, cnt));
+                p->DestroyItem(worst->GetBagSlot(), worst->GetSlot(), true);
+            }
+        }
+    }
+
+    // Scoon 2026-12-02: a mount item in the bags (bought on the riding errand, or looted) becomes a known mount: its teach spell is
+    // learned, or a use-to-ride item's own mount spell, so the bot rides it from the spellbook (best_mount_spell). Needs riding.
+    if ((RoamEnabled(guid) || IsEnabled(guid)) && p->IsAlive() && !p->IsInCombat() && p->HasSkill(762))
+    {
+        static std::unordered_map<uint64, uint32> mount_next;   // world thread only
+        uint32& mn = mount_next[guid];
+        if (!mn || now >= mn)
+        {
+            mn = now + 5;
+            std::vector<std::pair<Item*, uint32>> learn;   // item, mount spell
+            p->ForEachItem(ItemSearchLocation::Inventory, [&](Item* it)
+            {
+                ItemTemplate const* t = it->GetTemplate();
+                if (!t || t->GetClass() != ITEM_CLASS_MISCELLANEOUS || t->GetSubClass() != ITEM_SUBCLASS_MISCELLANEOUS_MOUNT)
+                    return ItemSearchCallbackResult::Continue;
+                for (ItemEffectEntry const* e : t->Effects)
+                {
+                    if (!e || e->SpellID <= 0) continue;
+                    SpellInfo const* si = sSpellMgr->GetSpellInfo(uint32(e->SpellID), DIFFICULTY_NONE);
+                    if (!si) continue;
+                    uint32 mount = si->HasAura(SPELL_AURA_MOUNTED) ? si->Id : 0;
+                    if (!mount)
+                        for (SpellEffectInfo const& se : si->GetEffects())
+                            if (se.Effect == SPELL_EFFECT_LEARN_SPELL)
+                                if (SpellInfo const* ls = sSpellMgr->GetSpellInfo(se.TriggerSpell, DIFFICULTY_NONE))
+                                    if (ls->HasAura(SPELL_AURA_MOUNTED)) { mount = ls->Id; break; }
+                    if (mount && !p->HasSpell(mount)) { learn.emplace_back(it, mount); break; }
+                }
+                return ItemSearchCallbackResult::Continue;
+            });
+            for (auto const& [it, mount] : learn)
+            {
+                ItemTemplate const* t = it->GetTemplate();
+                bool const use_to_ride = std::any_of(t->Effects.begin(), t->Effects.end(), [&](ItemEffectEntry const* e)
+                                                     { return e && uint32(e->SpellID) == mount; });
+                TC_LOG_INFO("playerbot.v2", "[self_mount] {} learns mount spell {} from item {}", p->GetName(), mount, t->GetId());
+                ChatHandler(p->GetSession()).SendSysMessage(Trinity::StringFormat("Self-bot: learned mount from {}.",
+                                                                                  t->GetName(DEFAULT_LOCALE)));
+                p->LearnSpell(mount, false);
+                if (!use_to_ride) p->DestroyItem(it->GetBagSlot(), it->GetSlot(), true);   // a teach item is spent, as when used
+            }
+        }
+    }
+
+    // Scoon 2026-12-02: craft mode (CraftMode.h), once a second.
+    ::Playerbot::Craft::Tick(p);
+
+    // Scoon 2026-12-02: profession ranks. While it quests, a profession trainer within 25 y (towns) teaches it the next rank of a
+    // profession it has (Apprentice -> Journeyman -> Expert -> Artisan: the trainer spells that raise the skill cap), when its skill
+    // is at the cap and it can pay, as the trainer would (Trainer::TeachSpell checks level, skill and gold). Recipes are left alone.
+    if ((RoamEnabled(guid) || IsEnabled(guid)) && p->IsAlive() && !p->IsInCombat())
+    {
+        static std::unordered_map<uint64, uint32> train_next;   // world thread only
+        uint32& tn = train_next[guid];
+        if (!tn || now >= tn)
+        {
+            tn = now + 30;
+            std::list<Creature*> near;
+            Trinity::AnyUnitInObjectRangeCheck check(p, 25.0f);
+            Trinity::CreatureListSearcher<Trinity::AnyUnitInObjectRangeCheck> searcher(p, near, check);
+            Cell::VisitGridObjects(p, searcher, 25.0f);
+            auto raises_cap = [](uint32 spell_id)
+            {
+                SpellInfo const* si = sSpellMgr->GetSpellInfo(spell_id, DIFFICULTY_NONE);
+                if (!si) return false;
+                for (SpellEffectInfo const& e : si->GetEffects())
+                {
+                    if (e.Effect == SPELL_EFFECT_SKILL_STEP) return true;
+                    if (e.Effect == SPELL_EFFECT_LEARN_SPELL)
+                        if (SpellInfo const* t = sSpellMgr->GetSpellInfo(e.TriggerSpell, DIFFICULTY_NONE))
+                            for (SpellEffectInfo const& te : t->GetEffects())
+                                if (te.Effect == SPELL_EFFECT_SKILL_STEP) return true;
+                }
+                return false;
+            };
+            for (Creature* npc : near)
+            {
+                if (!npc || !npc->IsAlive()) continue;
+                Trainer::Trainer const* tr = sObjectMgr->GetTrainer(sObjectMgr->GetCreatureDefaultTrainer(npc->GetEntry()));
+                if (!tr || tr->GetType() != Trainer::Type::Tradeskill) continue;
+                for (Trainer::Spell const& ts : tr->GetSpells())
+                {
+                    if (!ts.ReqSkillLine || !p->HasSkill(ts.ReqSkillLine) || p->HasSpell(ts.SpellId)) continue;
+                    if (p->GetSkillValue(ts.ReqSkillLine) < p->GetMaxSkillValue(ts.ReqSkillLine)) continue;   // not at the cap yet
+                    if (ts.ReqSkillRank > p->GetSkillValue(ts.ReqSkillLine) || ts.ReqLevel > p->GetLevel()) continue;
+                    if (ts.MoneyCost > p->GetMoney() || !raises_cap(ts.SpellId)) continue;
+                    tr->TeachSpell(npc, p, ts.SpellId);
+                    TC_LOG_INFO("playerbot.v2", "[self_train] {} learns profession rank spell {} (skill {}) from {}", p->GetName(), ts.SpellId,
+                                ts.ReqSkillLine, npc->GetName());
+                    ChatHandler(p->GetSession()).SendSysMessage(Trinity::StringFormat("Self-bot: trained the next profession rank at {}.",
+                                                                                      npc->GetName()));
+                    break;
+                }
+            }
+        }
+    }
+
+    // Scoon 2026-12-01: companion gear. While it quests, the self bot's own companions (bots of its account in its group, within 40 y,
+    // out of combat) hand it a piece from their bags that is an upgrade it can wear (TradeShop::PickGifts / IsUpgrade, the same pick
+    // as their "I've got an upgrade for you" line), one piece every 15 s; idle:equip_upgrade then puts it on. Before, they only said
+    // so and waited for a trade the player never opened. Not soulbound pieces (a trade couldn't move those either).
+    if ((RoamEnabled(guid) || IsEnabled(guid)) && p->IsAlive() && !p->IsInCombat())
+        if (Group* grp = p->GetGroup())
+        {
+            static std::unordered_map<uint64, uint32> gift_next;   // world thread only
+            uint32& next = gift_next[guid];
+            if (!next || now >= next)
+            {
+                next = now + 15;
+                bool given = false;
+                for (GroupReference const& ref : grp->GetMembers())
+                {
+                    Player* bot = ref.GetSource();
+                    if (given || !bot || bot == p || !bot->GetSession() || !bot->GetSession()->IsBot() || !bot->IsAlive() || bot->IsInCombat()
+                        || bot->GetMap() != p->GetMap() || !bot->IsWithinDistInMap(p, 40.0f))
+                        continue;
+                    if (!::Playerbot::Services::Owners().IsOwner(bot->GetGUID().GetCounter(), p->GetSession()->GetAccountId(), guid))
+                        continue;
+                    for (Item* it : ::Playerbot::TradeShop::PickGifts(bot, p, "stuff"))
+                    {
+                        ItemTemplate const* t = it ? it->GetTemplate() : nullptr;
+                        if (!t || it->IsSoulBound() || !::Playerbot::TradeShop::IsUpgrade(p, t) || p->CanUseItem(t) != EQUIP_ERR_OK) continue;
+                        ItemPosCountVec dest;
+                        if (p->CanStoreItem(NULL_BAG, NULL_SLOT, dest, it, false) != EQUIP_ERR_OK) continue;
+                        std::string const name = t->GetName(DEFAULT_LOCALE);
+                        it->SetGiftCreator(bot->GetGUID());
+                        bot->MoveItemFromInventory(it->GetBagSlot(), it->GetSlot(), true);
+                        p->MoveItemToInventory(dest, it, true, true);
+                        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+                        bot->SaveInventoryAndGoldToDB(trans);
+                        p->SaveInventoryAndGoldToDB(trans);
+                        CharacterDatabase.CommitTransaction(trans);
+                        TC_LOG_INFO("playerbot.v2", "[self_gift] {} gives {} {} ({}): an upgrade for it", bot->GetName(), p->GetName(), t->GetId(), name);
+                        ChatHandler(p->GetSession()).SendSysMessage(Trinity::StringFormat("Self-bot: {} gave you {} (an upgrade).", bot->GetName(), name));
+                        given = true;
+                        break;
+                    }
+                }
+            }
+        }
     // Queued announcements (SelfAnnounce runs on a bot worker; chat goes out here, on the world thread).
     std::vector<std::string> lines;
     uint8 mode = 0;
@@ -1001,9 +1292,29 @@ void SelfTick(Player* p)
         else if (mode)
             ChatHandler(p->GetSession()).SendSysMessage("Self-bot doing: " + line);
     }
+    if (resume_now)
+    {
+        if (resume_now & 2) Enable(p, "");
+        TC_LOG_INFO("playerbot.v2", "[self_resume] {} questing back on", p->GetName());
+        ChatHandler(p->GetSession()).SendSysMessage("Self-bot: pause over, questing again.");
+    }
     if (stop.empty()) return;
     bool const had_guide = IsEnabled(guid);
     if (had_guide) Disable(p);
+    uint32 pause_left = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_roam_mx);
+        auto it = g_self.find(guid);
+        if (it != g_self.end() && it->second.pause_until) pause_left = it->second.pause_until - now;
+    }
+    if (pause_left)
+    {
+        TC_LOG_INFO("playerbot.v2", "[self_pause] {} questing paused {} s: {}", p->GetName(), pause_left, stop);
+        ChatHandler(p->GetSession()).SendSysMessage(Trinity::StringFormat(
+            "Self-bot: questing paused - {}. It goes on by itself in {} min (`.playerbot self stop` to stop it for good).", stop,
+            (pause_left + 59) / 60));
+        return;
+    }
     TC_LOG_INFO("playerbot.v2", "[self_stop] {} questing off: {}", p->GetName(), stop);
     ChatHandler(p->GetSession()).SendSysMessage(Trinity::StringFormat(
         "Self-bot: questing stopped - {}. It fights and follows only now. `.playerbot self quest on`{} to go on.",
@@ -1056,6 +1367,7 @@ bool DescribeRule(BotSnapshot const& s, std::string const& rule, std::string& ke
             case GuideAct::SetHome: text = "setting my hearthstone here"; break;
             case GuideAct::Abandon: text = "dropping " + QuestTitle(gv.quest); break;
             case GuideAct::Grind:  text = "grinding to the next level"; break;
+            case GuideAct::Buy:    text = "buying quest materials"; break;
             default: return false;
         }
         return true;
@@ -1137,6 +1449,324 @@ bool IsQuestTargetMob(BotSnapshot const& s, uint32 creature_entry)
     return false;
 }
 
+// ---- Scoon 2026-12-13: finding the quest mobs (200 y live scan, then the spawn table) ----
+namespace
+{
+// Is `entry` a creature the quest `quest` still needs (a kill, or a drop it still needs)? quest 0 = any quest in the log.
+bool QuestWantsCreature(BotSnapshot const& s, uint32 quest, uint32 entry)
+{
+    for (auto const& q : s.quest_log.quests)
+    {
+        if (quest && q.quest_id != quest) continue;
+        if (q.state == 1 || q.unachievable) continue;
+        for (auto const& o : q.objectives)
+        {
+            if (o.amount > 0 && o.progress >= o.amount) continue;
+            if (o.type == QUEST_OBJECTIVE_MONSTER)
+            {
+                if (uint32(o.object_id) == entry) return true;
+                for (uint32 a : o.credit_alias_entries) if (a == entry) return true;
+            }
+            else if (o.type == QUEST_OBJECTIVE_ITEM && o.object_id > 0)
+            {
+                uint32 const item = uint32(o.object_id);
+                if (QuestItemDropsFromCreature(item, entry)) return true;
+                if (std::vector<uint32> const* drops = sObjectMgr->GetCreatureQuestItemList(entry, DIFFICULTY_NONE))
+                    if (std::find(drops->begin(), drops->end(), item) != drops->end()) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// The entries the quest still needs as kills or (known) drops. Drops only through the creature quest-item lists (cheap).
+std::vector<uint32> WantedEntries(BotSnapshot const& s, uint32 quest, std::vector<uint32>* go_out = nullptr)
+{
+    std::vector<uint32> out;
+    // The objective index (QuestObjectiveLocations): every creature that is the target or drops the item, every object to use / loot.
+    for (auto const& q : s.quest_log.quests)
+    {
+        if (quest && q.quest_id != quest) continue;
+        if (q.state == 1 || q.unachievable) continue;
+        for (auto const& o : q.objectives)
+        {
+            if (o.amount > 0 && o.progress >= o.amount) continue;
+            if (ObjectiveLocationSet const* ls = FindQuestObjectiveLocations(q.quest_id, o.id))
+            {
+                out.insert(out.end(), ls->creature_sources.begin(), ls->creature_sources.end());
+                if (go_out) go_out->insert(go_out->end(), ls->go_sources.begin(), ls->go_sources.end());
+            }
+            if (go_out && o.type == QUEST_OBJECTIVE_GAMEOBJECT && o.object_id > 0) go_out->push_back(uint32(o.object_id));
+        }
+    }
+    if (go_out)
+    {
+        std::sort(go_out->begin(), go_out->end());
+        go_out->erase(std::unique(go_out->begin(), go_out->end()), go_out->end());
+    }
+    for (auto const& q : s.quest_log.quests)
+    {
+        if (quest && q.quest_id != quest) continue;
+        if (q.state == 1 || q.unachievable) continue;
+        for (auto const& o : q.objectives)
+        {
+            if (o.amount > 0 && o.progress >= o.amount) continue;
+            if (o.type == QUEST_OBJECTIVE_MONSTER && o.object_id > 0)
+            {
+                out.push_back(uint32(o.object_id));
+                for (uint32 a : o.credit_alias_entries) out.push_back(a);
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+std::mutex g_spawn_mx;
+std::unordered_map<uint32, std::vector<std::array<float, 4>>> g_spawns_by_entry;   // entry -> (map, x, y, z), lazily
+std::unordered_map<uint64, std::vector<std::pair<std::array<float, 2>, uint32>>> g_searched;   // guid -> (x,y), until (game s)
+
+std::vector<std::array<float, 4>> const& SpawnsOf(uint32 entry)
+{
+    auto it = g_spawns_by_entry.find(entry);
+    if (it != g_spawns_by_entry.end()) return it->second;
+    std::vector<std::array<float, 4>> v;
+    for (auto const& [spawn_id, data] : sObjectMgr->GetAllCreatureData())
+        if (data.id == entry)
+            v.push_back({ float(data.mapId), data.spawnPoint.GetPositionX(), data.spawnPoint.GetPositionY(), data.spawnPoint.GetPositionZ() });
+    return g_spawns_by_entry.emplace(entry, std::move(v)).first->second;
+}
+
+std::unordered_map<uint32, std::vector<std::array<float, 4>>> g_go_spawns_by_entry;
+std::vector<std::array<float, 4>> const& GoSpawnsOf(uint32 entry)
+{
+    auto it = g_go_spawns_by_entry.find(entry);
+    if (it != g_go_spawns_by_entry.end()) return it->second;
+    std::vector<std::array<float, 4>> v;
+    for (auto const& [spawn_id, data] : sObjectMgr->GetAllGameObjectData())
+        if (data.id == entry)
+            v.push_back({ float(data.mapId), data.spawnPoint.GetPositionX(), data.spawnPoint.GetPositionY(), data.spawnPoint.GetPositionZ() });
+    return g_go_spawns_by_entry.emplace(entry, std::move(v)).first->second;
+}
+
+bool Searched(uint64 guid, float x, float y, uint32 now)
+{
+    auto it = g_searched.find(guid);
+    if (it == g_searched.end()) return false;
+    auto& v = it->second;
+    v.erase(std::remove_if(v.begin(), v.end(), [&](auto const& e) { return e.second <= now; }), v.end());
+    for (auto const& e : v)
+        if ((e.first[0] - x) * (e.first[0] - x) + (e.first[1] - y) * (e.first[1] - y) < 100.f * 100.f) return true;   // 100 y round the spot it looked from
+    return false;
+}
+} // namespace
+
+void QuestSpawnSearched(uint64 guid, float x, float y)
+{
+    std::lock_guard<std::mutex> lk(g_spawn_mx);
+    g_searched[guid].push_back({ std::array<float, 2>{ x, y }, uint32(GameTime::GetGameTime()) + 180 });
+}
+
+void LogGaveUp(uint64 guid, uint32 quest)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    NoteGaveUp(guid, quest, uint32(GameTime::GetGameTime()));
+}
+
+void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
+{
+    if (!p || !out.active || out.errand || p->IsInFlight() || !p->IsInWorld() || p->GetMap()->Instanceable()) return;
+    bool const town = out.act == GuideAct::Accept || out.act == GuideAct::Turnin || out.act == GuideAct::Train || out.act == GuideAct::SetHome
+                   || out.act == GuideAct::GetFp || out.act == GuideAct::Buy || out.act == GuideAct::Fly;
+    if (town && (!out.has_pos || (out.map == p->GetMapId() && p->GetExactDist2d(out.x, out.y) < 120.f))) return;
+    uint64 const guid = p->GetGUID().GetCounter();
+    uint32 const now = uint32(GameTime::GetGameTime());
+    std::unordered_map<uint32, uint32> gave;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        auto it = g_gaveup.find(guid);
+        if (it != g_gaveup.end()) gave = it->second;
+    }
+    uint32 const map = p->GetMapId();
+    struct Best { bool ok = false; float d = 0.f; GuideAct act = GuideAct::None; uint32 quest = 0, npc = 0, object = 0; float x = 0, y = 0, z = 0; } best;
+    {
+    std::lock_guard<std::mutex> lk(g_spawn_mx);
+    auto nearest = [&](std::vector<std::array<float, 4>> const& v, float& d, std::array<float, 4>& at)
+    {
+        bool found = false;
+        for (auto const& sp : v)
+        {
+            if (uint32(sp[0]) != map) continue;
+            float const dd = p->GetExactDist2d(sp[1], sp[2]);
+            if (dd > 2000.f) continue;
+            if (!found || dd < d) { d = dd; at = sp; found = true; }
+        }
+        return found;
+    };
+    for (auto const& q : s.quest_log.quests)
+    {
+        if (q.unachievable || (q.flags & 0x38)) continue;   // dungeon / raid / group
+        if (auto g = gave.find(q.quest_id); g != gave.end() && now < g->second) continue;
+        if (q.state == 1)
+        {
+            for (auto const& [qid, entry] : sObjectMgr->GetCreatureQuestInvolvedRelationReverseBounds(q.quest_id))
+            {
+                float d = 0.f; std::array<float, 4> at{};
+                if (!nearest(SpawnsOf(entry), d, at)) continue;
+                d -= 150.f;   // turn-ins first
+                if (!best.ok || d < best.d) best = Best{ true, d, GuideAct::Turnin, q.quest_id, entry, 0, at[1], at[2], at[3] };
+            }
+            for (auto const& [qid, entry] : sObjectMgr->GetGOQuestInvolvedRelationReverseBounds(q.quest_id))
+            {
+                float d = 0.f; std::array<float, 4> at{};
+                if (!nearest(GoSpawnsOf(entry), d, at)) continue;
+                d -= 150.f;
+                if (!best.ok || d < best.d) best = Best{ true, d, GuideAct::Turnin, q.quest_id, 0, entry, at[1], at[2], at[3] };
+            }
+            continue;
+        }
+        if (q.level > p->GetLevel() + 3u) continue;   // red: later
+        std::vector<uint32> go;
+        std::vector<uint32> const mobs = WantedEntries(s, q.quest_id, &go);
+        for (uint32 e : mobs)
+        {
+            float d = 0.f; std::array<float, 4> at{};
+            if (nearest(SpawnsOf(e), d, at) && (!best.ok || d < best.d)) best = Best{ true, d, GuideAct::Work, q.quest_id, 0, 0, at[1], at[2], at[3] };
+        }
+        for (uint32 e : go)
+        {
+            float d = 0.f; std::array<float, 4> at{};
+            if (nearest(GoSpawnsOf(e), d, at) && (!best.ok || d < best.d)) best = Best{ true, d, GuideAct::Work, q.quest_id, 0, 0, at[1], at[2], at[3] };
+        }
+    }
+    }
+    if (!best.ok) return;
+    {
+        // The guide's goal clock waits while the quest log drives (its goal would time out and be skipped meanwhile).
+        std::lock_guard<std::mutex> lk(g_mx);
+        auto it = g_prog.find(guid);
+        if (it != g_prog.end() && it->second.goal_since) it->second.goal_since = now;
+    }
+    std::vector<uint32> offer = std::move(out.offer_ok);
+    out.reset();
+    out.offer_ok = std::move(offer);
+    out.active = true;
+    out.log_mode = true;
+    out.act = best.act;
+    out.quest = best.quest;
+    out.npc = best.npc;
+    out.object = best.object;
+    out.gen = best.quest;   // one "goal" per quest for the rules' per-goal clocks
+    out.step = 0xFFFF;
+    out.focus.push_back(best.quest);
+    if (best.act == GuideAct::Turnin) { out.has_pos = true; out.map = map; out.x = best.x; out.y = best.y; out.z = best.z; }
+    static std::mutex log_mx;
+    static std::unordered_map<uint64, uint32> last;
+    std::lock_guard<std::mutex> lk2(log_mx);
+    if (last[guid] != best.quest * 2u + (best.act == GuideAct::Turnin))
+    {
+        last[guid] = best.quest * 2u + (best.act == GuideAct::Turnin);
+        TC_LOG_INFO("playerbot.v2", "[guide_log] {} quest log: {} quest {} ({:.0f} y)", p->GetName(),
+                    best.act == GuideAct::Turnin ? "turn in" : "work on", best.quest, best.act == GuideAct::Turnin ? best.d + 150.f : best.d);
+    }
+}
+
+void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
+{
+    if (!p || !out.active || out.act != GuideAct::Work || !out.quest) return;
+    std::vector<uint32> wanted_go;
+    std::vector<uint32> const wanted = WantedEntries(s, out.quest, &wanted_go);
+    bool open = false;   // anything of the goal's quest still to do with mobs, drops or objects
+    for (auto const& q : s.quest_log.quests)
+        if (q.quest_id == out.quest)
+            for (auto const& o : q.objectives)
+                if (!(o.amount > 0 && o.progress >= o.amount)
+                    && (o.type == QUEST_OBJECTIVE_MONSTER || o.type == QUEST_OBJECTIVE_ITEM || o.type == QUEST_OBJECTIVE_GAMEOBJECT))
+                    open = true;
+    if (!open) return;
+    out.qt_wanted = true;
+    // Scoon 2026-12-13: no new pull on low HP / mana; the eat / drink rules run first.
+    if (!p->IsInCombat()
+        && (p->GetHealthPct() < 55.f || (p->GetPowerType() == POWER_MANA && p->GetMaxPower(POWER_MANA) > 0 && p->GetPowerPct(POWER_MANA) < 35.f)))
+        out.rest_first = true;
+
+    // 1. Live ones within 200 y, nearest first: a quest mob, and a usable quest object (box, herb, chest).
+    {
+        std::list<Creature*> found;
+        Trinity::AllWorldObjectsInRange chk(p, 200.f);
+        Trinity::CreatureListSearcher<Trinity::AllWorldObjectsInRange> searcher(p, found, chk);
+        Cell::VisitAllObjects(p, searcher, 200.f);
+        Creature const* best = nullptr;
+        float bd = 0.f;
+        for (Creature const* c : found)
+        {
+            if (!c->IsAlive() || !c->IsInWorld() || c->IsInEvadeMode()) continue;
+            if (c->GetLevel() > p->GetLevel() + 3u) continue;
+            if (!p->IsValidAttackTarget(c)) continue;
+            if (Unit const* v = c->GetVictim(); v && v != p) continue;   // someone else's fight
+            if (!QuestWantsCreature(s, out.quest, c->GetEntry())) continue;
+            // Scoon 2026-12-13: pick the mob that pulls alone. Each idle hostile mob within 10 y of it costs 60 y of distance, and each
+            // level above the bot 15 y; one with 3+ around it is taken only when nothing else is in range.
+            uint32 pack = 0;
+            for (Creature const* o : found)
+                if (o != c && o->IsAlive() && !o->IsInCombat() && o->IsHostileTo(p) && !o->IsCritter() && o->GetExactDist2d(c) <= 10.f)
+                    ++pack;
+            float d = p->GetExactDist2d(c) + 60.f * pack + (c->GetLevel() > p->GetLevel() ? 15.f * (c->GetLevel() - p->GetLevel()) : 0.f);
+            if (pack >= 3) d += 1000.f;
+            if (!best || d < bd) { best = c; bd = d; }
+        }
+        if (best)
+        {
+            out.qt_guid = best->GetGUID();
+            out.qt_entry = best->GetEntry();
+            out.qt_x = best->GetPositionX(); out.qt_y = best->GetPositionY(); out.qt_z = best->GetPositionZ();
+        }
+    }
+    {
+        std::list<GameObject*> found;
+        Trinity::AllWorldObjectsInRange chk(p, 200.f);
+        Trinity::GameObjectListSearcher<Trinity::AllWorldObjectsInRange> searcher(p, found, chk);
+        Cell::VisitAllObjects(p, searcher, 200.f);
+        GameObject const* best = nullptr;
+        float bd = 0.f;
+        for (GameObject const* go : found)
+        {
+            if (!go->IsInWorld() || !go->isSpawned()) continue;
+            if (!IsQuestTargetObject(s, go->GetEntry()) && !std::binary_search(wanted_go.begin(), wanted_go.end(), go->GetEntry())) continue;
+            if (!go->ActivateToQuest(p)) continue;   // not lootable / usable for this character's quests right now
+            float const d = p->GetExactDist2dSq(go);
+            if (!best || d < bd) { best = go; bd = d; }
+        }
+        if (best)
+        {
+            out.qo_guid = best->GetGUID();
+            out.qo_entry = best->GetEntry();
+            out.qo_x = best->GetPositionX(); out.qo_y = best->GetPositionY(); out.qo_z = best->GetPositionZ();
+        }
+    }
+    if (!out.qt_guid.IsEmpty() || !out.qo_guid.IsEmpty()) return;
+
+    // 2. The nearest spawn point of a wanted creature or object on this map not searched lately (where Questie would pin it).
+    uint64 const guid = p->GetGUID().GetCounter();
+    uint32 const now = uint32(GameTime::GetGameTime());
+    std::lock_guard<std::mutex> lk(g_spawn_mx);
+    float sd = 0.f;
+    auto consider = [&](std::vector<std::array<float, 4>> const& spawns, uint32 e)
+    {
+        for (auto const& sp : spawns)
+        {
+            if (uint32(sp[0]) != p->GetMapId()) continue;
+            if (Searched(guid, sp[1], sp[2], now)) continue;
+            float const d = p->GetExactDist2dSq(sp[1], sp[2]);
+            if (d > 1500.f * 1500.f) continue;   // the other end of the continent is not this goal's camp
+            if (!out.qs_set || d < sd) { out.qs_set = true; sd = d; out.qs_x = sp[1]; out.qs_y = sp[2]; out.qs_z = sp[3]; out.qs_entry = e; }
+        }
+    };
+    for (uint32 e : wanted) consider(SpawnsOf(e), e);
+    for (uint32 e : wanted_go) consider(GoSpawnsOf(e), e);
+}
+
 bool IsQuestTargetObject(BotSnapshot const& s, uint32 go_entry)
 {
     if (!go_entry) return false;
@@ -1166,6 +1796,370 @@ bool IsEnabled(uint64 guid)
     return it != g_prog.end() && it->second.enabled;
 }
 
+
+// ---- Scoon 2026-12-02: riding and a mount at 40 (an errand ahead of the guide's goal; the guide waits) ----
+namespace
+{
+constexpr uint32 kSkillRiding = 762;
+struct NpcSpot { uint32 entry = 0; uint32 map = 0; float x = 0, y = 0, z = 0; uint32 faction = 0; };
+std::vector<NpcSpot> g_riding_trainers, g_mount_vendors;
+bool g_errand_built = false;
+std::unordered_map<uint64, uint32> g_errand_cooldown;   // guid -> game seconds (under g_mx)
+
+bool StepsRiding(SpellInfo const* si)
+{
+    if (!si) return false;
+    for (SpellEffectInfo const& e : si->GetEffects())
+        if ((e.Effect == SPELL_EFFECT_SKILL_STEP || e.Effect == SPELL_EFFECT_SKILL) && uint32(e.MiscValue) == kSkillRiding) return true;
+    return false;
+}
+
+bool TeachesRiding(uint32 spell_id)
+{
+    SpellInfo const* si = sSpellMgr->GetSpellInfo(spell_id, DIFFICULTY_NONE);
+    if (StepsRiding(si)) return true;
+    if (si)
+        for (SpellEffectInfo const& e : si->GetEffects())
+            if (e.Effect == SPELL_EFFECT_LEARN_SPELL && StepsRiding(sSpellMgr->GetSpellInfo(e.TriggerSpell, DIFFICULTY_NONE))) return true;
+    return false;
+}
+
+bool IsMountItem(ItemTemplate const* t)
+{
+    return t && t->GetClass() == ITEM_CLASS_MISCELLANEOUS && t->GetSubClass() == ITEM_SUBCLASS_MISCELLANEOUS_MOUNT;
+}
+
+void BuildErrandSpots()
+{
+    if (g_errand_built) return;
+    g_errand_built = true;
+    std::unordered_map<uint32, uint8> kind;   // entry -> 1 riding trainer, 2 mount vendor, 0 neither
+    for (auto const& [spawn_id, data] : sObjectMgr->GetAllCreatureData())
+    {
+        uint32 const entry = data.id;
+        auto it = kind.find(entry);
+        if (it == kind.end())
+        {
+            uint8 k = 0;
+            if (Trainer::Trainer const* tr = sObjectMgr->GetTrainer(sObjectMgr->GetCreatureDefaultTrainer(entry)))
+                for (Trainer::Spell const& ts : tr->GetSpells())
+                    if (TeachesRiding(ts.SpellId)) { k = 1; break; }
+            if (!k)
+                if (VendorItemData const* items = sObjectMgr->GetNpcVendorItemList(entry))
+                    for (VendorItem const& vi : items->m_items)
+                        if (IsMountItem(sObjectMgr->GetItemTemplate(vi.item))) { k = 2; break; }
+            it = kind.emplace(entry, k).first;
+        }
+        if (!it->second) continue;
+        CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(entry);
+        NpcSpot sp;
+        sp.entry = entry; sp.map = data.mapId;
+        sp.x = data.spawnPoint.GetPositionX(); sp.y = data.spawnPoint.GetPositionY(); sp.z = data.spawnPoint.GetPositionZ();
+        sp.faction = ct ? ct->faction : 0u;
+        (it->second == 1 ? g_riding_trainers : g_mount_vendors).push_back(sp);
+    }
+    TC_LOG_INFO("playerbot.v2", "[guide] errands: {} riding trainer spawns, {} mount vendor spawns", g_riding_trainers.size(),
+                g_mount_vendors.size());
+}
+
+bool FriendlyTo(Player const* p, uint32 faction)
+{
+    FactionTemplateEntry const* mine = p->GetFactionTemplateEntry();
+    FactionTemplateEntry const* theirs = sFactionTemplateStore.LookupEntry(faction);
+    return mine && theirs && !mine->IsHostileTo(theirs);
+}
+
+bool KnowsMount(Player const* p)
+{
+    for (auto const& [spell_id, ps] : p->GetSpellMap())
+    {
+        if (ps.state == PLAYERSPELL_REMOVED || ps.disabled) continue;
+        if (SpellInfo const* si = sSpellMgr->GetSpellInfo(spell_id, DIFFICULTY_NONE))
+            if (si->HasAura(SPELL_AURA_MOUNTED)) return true;
+    }
+    return false;
+}
+
+// The errand now: riding at the nearest friendly trainer, then the cheapest mount the character can use at the nearest vendor.
+// False when none, not affordable yet or cooling down (looked at again every 60 s).
+bool PickErrand(Player const* p, GuideView& out)
+{
+    if (p->GetLevel() < 40 || p->IsInFlight() || p->GetMap()->Instanceable()) return false;
+    uint32 const now = uint32(GameTime::GetGameTime());
+    uint64 const guid = p->GetGUID().GetCounter();
+    auto cd = g_errand_cooldown.find(guid);
+    if (cd != g_errand_cooldown.end() && now < cd->second) return false;
+    bool const riding = p->HasSkill(kSkillRiding);
+    if (riding && KnowsMount(p)) { g_errand_cooldown[guid] = now + 60; return false; }
+    BuildErrandSpots();
+    NpcSpot const* best = nullptr;
+    uint32 best_item = 0;
+    float bd = 0.f;
+    for (NpcSpot const& sp : riding ? g_mount_vendors : g_riding_trainers)
+    {
+        if (sp.map != p->GetMapId() || !FriendlyTo(p, sp.faction)) continue;
+        uint32 item = 0;
+        if (!riding)
+        {
+            bool ok = false;
+            if (Trainer::Trainer const* tr = sObjectMgr->GetTrainer(sObjectMgr->GetCreatureDefaultTrainer(sp.entry)))
+                for (Trainer::Spell const& ts : tr->GetSpells())
+                    if (TeachesRiding(ts.SpellId) && ts.ReqLevel <= p->GetLevel() && ts.MoneyCost <= p->GetMoney()) { ok = true; break; }
+            if (!ok) continue;
+        }
+        else
+        {
+            VendorItemData const* items = sObjectMgr->GetNpcVendorItemList(sp.entry);
+            if (!items) continue;
+            uint64 cheapest = ~uint64(0);
+            for (VendorItem const& vi : items->m_items)
+            {
+                ItemTemplate const* t = sObjectMgr->GetItemTemplate(vi.item);
+                if (!IsMountItem(t) || vi.ExtendedCost) continue;
+                if (!t->GetAllowableRace().HasRace(p->GetRace())) continue;
+                if (t->GetRequiredReputationFaction() &&
+                    uint32(p->GetReputationRank(t->GetRequiredReputationFaction())) < t->GetRequiredReputationRank()) continue;
+                if (t->GetBaseRequiredLevel() > int32(p->GetLevel()) || t->GetBuyPrice() > p->GetMoney()) continue;
+                if (t->GetBuyPrice() < cheapest) { cheapest = t->GetBuyPrice(); item = vi.item; }
+            }
+            if (!item) continue;
+        }
+        float const d = p->GetExactDist2dSq(sp.x, sp.y);
+        if (!best || d < bd) { best = &sp; bd = d; best_item = item; }
+    }
+    if (!best) { g_errand_cooldown[guid] = now + 60; return false; }
+    out.active = true;
+    out.allow_native = false;
+    out.errand = true;
+    out.act = riding ? GuideAct::Buy : GuideAct::Train;
+    out.npc = best->entry;
+    out.item = best_item;
+    out.count = riding ? 1 : 0;
+    out.has_pos = true; out.map = best->map; out.x = best->x; out.y = best->y; out.z = best->z;
+    return true;
+}
+} // namespace
+
+void ErrandFailed(uint64 guid) { ErrandWait(guid, 1800); }
+
+// ---- Scoon 2026-12-13: vendor runs ----
+namespace
+{
+struct VendorSpot { uint32 entry = 0; uint32 map = 0; float x = 0, y = 0, z = 0; uint32 faction = 0; bool repair = false; };
+std::vector<VendorSpot> g_vendor_spots;
+bool g_vendor_built = false;
+std::mutex g_vendor_mx;
+std::unordered_map<uint64, uint32> g_vendor_cd;                                         // guid -> no vendor run until (game s)
+std::unordered_map<uint64, std::vector<std::pair<std::array<float, 2>, uint32>>> g_vendor_bad;   // guid -> vendor spot, until
+
+void BuildVendorSpots()
+{
+    if (g_vendor_built) return;
+    g_vendor_built = true;
+    for (auto const& [spawn_id, data] : sObjectMgr->GetAllCreatureData())
+    {
+        CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(data.id);
+        if (!ct || !(ct->npcflag & UNIT_NPC_FLAG_VENDOR)) continue;
+        VendorItemData const* items = sObjectMgr->GetNpcVendorItemList(data.id);
+        if (!items || items->m_items.empty()) continue;
+        VendorSpot v;
+        v.entry = data.id; v.map = data.mapId; v.faction = ct->faction; v.repair = (ct->npcflag & UNIT_NPC_FLAG_REPAIR) != 0;
+        v.x = data.spawnPoint.GetPositionX(); v.y = data.spawnPoint.GetPositionY(); v.z = data.spawnPoint.GetPositionZ();
+        g_vendor_spots.push_back(v);
+    }
+    TC_LOG_INFO("playerbot.v2", "[guide] vendor runs: {} vendor spawns", g_vendor_spots.size());
+}
+
+uint32 LowestDurabilityPct(Player const* p)
+{
+    uint32 low = 100;
+    for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+        if (Item const* it = p->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+        {
+            uint32 const maxd = *it->m_itemData->MaxDurability;
+            if (!maxd) continue;
+            uint32 const pct = *it->m_itemData->Durability * 100 / maxd;
+            low = std::min(low, pct);
+        }
+    return low;
+}
+
+bool HasGreysToSell(Player const* p)
+{
+    bool found = false;
+    p->ForEachItem(ItemSearchLocation::Inventory, [&](Item* it)
+    {
+        ItemTemplate const* t = it->GetTemplate();
+        if (t && t->GetQuality() == ITEM_QUALITY_POOR && t->GetSellPrice() > 0) { found = true; return ItemSearchCallbackResult::Stop; }
+        return ItemSearchCallbackResult::Continue;
+    });
+    return found;
+}
+
+bool PickVendorErrand(Player const* p, GuideView& out)
+{
+    if (p->IsInFlight() || p->GetMap()->Instanceable()) return false;
+    uint64 const guid = p->GetGUID().GetCounter();
+    uint32 const now = uint32(GameTime::GetGameTime());
+    bool const broken = LowestDurabilityPct(p) <= 20;
+    bool const full = p->GetFreeInventorySlotCount() <= 2 && HasGreysToSell(p);
+    if (!broken && !full) return false;
+    std::lock_guard<std::mutex> lk(g_vendor_mx);
+    auto cd = g_vendor_cd.find(guid);
+    if (cd != g_vendor_cd.end() && now < cd->second) return false;
+    BuildVendorSpots();
+    auto& bad = g_vendor_bad[guid];
+    bad.erase(std::remove_if(bad.begin(), bad.end(), [&](auto const& e) { return e.second <= now; }), bad.end());
+    VendorSpot const* best = nullptr;
+    float bd = 0.f;
+    for (VendorSpot const& v : g_vendor_spots)
+    {
+        if (v.map != p->GetMapId() || (broken && !v.repair) || !FriendlyTo(p, v.faction)) continue;
+        bool skip = false;
+        for (auto const& b : bad)
+            if (std::fabs(b.first[0] - v.x) < 5.f && std::fabs(b.first[1] - v.y) < 5.f) { skip = true; break; }
+        if (skip) continue;
+        float const d = p->GetExactDist2dSq(v.x, v.y);
+        if (!best || d < bd) { best = &v; bd = d; }
+    }
+    if (!best) return false;
+    out.active = true;
+    out.allow_native = false;
+    out.errand = true;
+    out.vendor_errand = true;
+    out.act = GuideAct::Buy;
+    out.npc = best->entry;
+    out.item = 0;
+    out.count = 0;
+    out.has_pos = true; out.map = best->map; out.x = best->x; out.y = best->y; out.z = best->z;
+    return true;
+}
+} // namespace
+
+void VendorErrandDone(uint64 guid)
+{
+    std::lock_guard<std::mutex> lk(g_vendor_mx);
+    g_vendor_cd[guid] = uint32(GameTime::GetGameTime()) + 600;
+}
+
+void VendorErrandFailed(uint64 guid, float x, float y)
+{
+    std::lock_guard<std::mutex> lk(g_vendor_mx);
+    g_vendor_bad[guid].push_back({ std::array<float, 2>{ x, y }, uint32(GameTime::GetGameTime()) + 1800 });
+}
+
+// ---- Scoon 2026-12-06: headless self-play ----
+
+bool IsHeadlessSelf(uint64 guid)
+{
+    std::lock_guard<std::mutex> lk(g_hs_mx);
+    return g_headless_self.count(guid) != 0;
+}
+
+bool SelfDriven(Player const* p)
+{
+    if (!p || !p->GetSession()) return false;
+    if (!p->GetSession()->IsBot()) return true;
+    return IsHeadlessSelf(p->GetGUID().GetCounter());
+}
+
+std::string SelfPlayStart(std::string const& name)
+{
+    ObjectGuid const g = sCharacterCache->GetCharacterGuidByName(name);
+    if (g.IsEmpty()) return "selfplay: no character named " + name + ".";
+    uint64 const guid = g.GetCounter();
+    if (Player* p = ObjectAccessor::FindConnectedPlayer(g))
+        if (p->GetSession() && !p->GetSession()->IsBot())
+            return "selfplay: " + name + " is logged in by its player; use `.playerbot self go` in game.";
+    {
+        std::lock_guard<std::mutex> lk(g_hs_mx);
+        g_headless_self.insert(guid);
+        g_headless_pending.insert(guid);
+    }
+    if (!Playerbot::Services::Lifecycle().is_bot(guid))
+        Playerbot::Services::Lifecycle().mark_as_bot_transient(guid);
+    Playerbot::Services::Owners().SetOwner(guid, sCharacterCache->GetCharacterAccountIdByGuid(g), /*player_guid=*/0u);
+    if (ObjectAccessor::FindConnectedPlayer(g))
+        return "selfplay: " + name + " is online headless; self-play starts on its next tick.";
+    auto res = Playerbot::Services::SessionMgr().LoginBot(g);
+    if (!res.ok)
+    {
+        std::lock_guard<std::mutex> lk(g_hs_mx);
+        g_headless_self.erase(guid);
+        g_headless_pending.erase(guid);
+        return "selfplay: login refused for " + name + ": " + res.reason;
+    }
+    TC_LOG_INFO("playerbot.v2", "[selfplay] {} logging in headless for self-play", name);
+    return "selfplay: " + name + " logging in headless; self-play (Polestar guide) starts when it is in the world.";
+}
+
+std::string SelfPlayStop(std::string const& name)
+{
+    ObjectGuid const g = sCharacterCache->GetCharacterGuidByName(name);
+    if (g.IsEmpty()) return "selfplay: no character named " + name + ".";
+    uint64 const guid = g.GetCounter();
+    {
+        std::lock_guard<std::mutex> lk(g_hs_mx);
+        g_headless_self.erase(guid);
+        g_headless_pending.erase(guid);
+    }
+    SetRoam(guid, false);
+    if (Player* p = ObjectAccessor::FindConnectedPlayer(g))
+        if (IsEnabled(guid)) Disable(p);
+    Playerbot::Services::SessionMgr().LogoutBot(g);
+    TC_LOG_INFO("playerbot.v2", "[selfplay] {} stopped and logged out", name);
+    return "selfplay: " + name + " stopped and logged out.";
+}
+
+void SelfPlayBoot()
+{
+    static bool done = false;
+    static uint32 first = 0;
+    if (done) return;
+    uint32 const now = uint32(GameTime::GetGameTime());
+    if (!first) { first = now; return; }
+    if (now - first < 60) return;
+    done = true;
+    std::string const list = sConfigMgr->GetStringDefault("Playerbot.SelfPlay.Characters", "");
+    std::string cur;
+    auto flush = [&]()
+    {
+        while (!cur.empty() && cur.front() == ' ') cur.erase(cur.begin());
+        while (!cur.empty() && cur.back() == ' ') cur.pop_back();
+        if (!cur.empty()) TC_LOG_INFO("playerbot.v2", "[selfplay] boot: {}", SelfPlayStart(cur));
+        cur.clear();
+    };
+    for (char ch : list) { if (ch == ',') flush(); else cur += ch; }
+    flush();
+}
+
+bool VendorYield(uint64 guid, bool low, uint32 now_ms)
+{
+    struct Y { uint32 start = 0, blocked_until = 0; };
+    static std::mutex mx;
+    static std::unordered_map<uint64, Y> ys;
+    std::lock_guard<std::mutex> lk(mx);
+    Y& y = ys[guid];
+    if (!low) { y.start = 0; return false; }
+    if (y.blocked_until && int32(now_ms - y.blocked_until) < 0) return false;
+    y.blocked_until = 0;
+    if (!y.start) y.start = now_ms | 1u;
+    if (now_ms - y.start > 180000u)
+    {
+        y.start = 0;
+        y.blocked_until = (now_ms + 900000u) | 1u;
+        TC_LOG_INFO("playerbot.v2", "[guide_vendor] bot {}: vendor walk for 3 min without selling: guide resumes for 15 min", guid);
+        return false;
+    }
+    return true;
+}
+
+void ErrandWait(uint64 guid, uint32 seconds)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    g_errand_cooldown[guid] = uint32(GameTime::GetGameTime()) + seconds;
+}
+
 void BuildView(Player const* p, GuideView& out)
 {
     out.reset();
@@ -1180,8 +2174,16 @@ void BuildView(Player const* p, GuideView& out)
     SaveOnExit save_on_exit{ guid, pr };
     {
         uint32 const t = uint32(GameTime::GetGameTime());
-        if (pr.last_seen && t - pr.last_seen > 30 && pr.goal_since) pr.goal_since += t - pr.last_seen;   // self-bot was off: pause
+        uint32 const gap = pr.last_seen ? t - pr.last_seen : 0;
+        if (gap > 30 && pr.goal_since) pr.goal_since += gap;   // self-bot was off: pause
         pr.last_seen = t;
+        // Scoon 2026-12-02: riding / a mount at 40 comes first; the guide's goal clock waits while it runs.
+        // Scoon 2026-12-13: bags full / gear breaking: the vendor run comes first (the guide's goal clock waits while it runs).
+        if (PickVendorErrand(p, out) || PickErrand(p, out))
+        {
+            if (gap <= 30 && pr.goal_since) pr.goal_since += gap;
+            return;
+        }
     }
 
     auto git = g_guides.find(pr.guide);
@@ -1197,6 +2199,41 @@ void BuildView(Player const* p, GuideView& out)
     uint32 const now = uint32(GameTime::GetGameTime());
 
     GuideDef const* gd = &git->second;
+    // Scoon 2026-12-13: rewind. A quest the character still holds from an earlier step (its kill / collect / turn-in not done, and no
+    // later step of the guide works on it) means the guide ran ahead: a give-up there skipped the quest, and every accept that needs
+    // it as a prerequisite counted as "can't take" and was skipped too (Wet at level 9 jumped from Foul Matriarch to Al'Aketh
+    // Assassins). Back to that step; a quest given up in the last 20 minutes is left alone. Checked every 10 s.
+    if (now - g_rewind_at[guid] >= 10 && pr.step > 0 && pr.step < gd->steps.size())
+    {
+        g_rewind_at[guid] = now;
+        auto later = [&](uint32 q)
+        {
+            for (size_t si = pr.step; si < gd->steps.size(); ++si)
+                for (Goal const& og : gd->steps[si].goals)
+                    if (og.quest == q && (og.type == GT::Work || og.type == GT::Turnin)) return true;
+            return false;
+        };
+        for (size_t si = 0; si < pr.step; ++si)
+        {
+            Step const& s = gd->steps[si];
+            if (!FilterOk(p, s.only, race)) continue;
+            uint32 hit = 0;
+            for (Goal const& og : s.goals)
+            {
+                if (!og.quest || og.optional || (og.type != GT::Work && og.type != GT::Turnin) || !FilterOk(p, og.only, race)) continue;
+                QuestStatus const qs = p->GetQuestStatus(og.quest);
+                if (qs != QUEST_STATUS_INCOMPLETE && qs != QUEST_STATUS_COMPLETE) continue;
+                if (GoalDone(p, og, false) || GaveUp(guid, og.quest, now) || later(og.quest)) continue;
+                hit = og.quest;
+                break;
+            }
+            if (!hit) continue;
+            TC_LOG_INFO("playerbot.v2", "[guide] {} rewinds {} from step {} to step {}: quest {} from there is still open", p->GetName(),
+                        gd->id, pr.step + 1, si + 1, hit);
+            SetStep(guid, pr, uint16(si));
+            break;
+        }
+    }
     Step const* st = nullptr;
     int goal_idx = -1;
     for (int guard = 0; guard < 400; ++guard)
@@ -1276,6 +2313,7 @@ void BuildView(Player const* p, GuideView& out)
                         p->GetName(), gd->id, pr.step, goal_idx, g.t, g.quest, g.npc, now - pr.goal_since);
             pr.done_mask |= uint64(1) << goal_idx;
             pr.cur_goal = -1;
+            NoteGaveUp(guid, g.quest, now);
             continue;
         }
         st = &s;
@@ -1288,9 +2326,22 @@ void BuildView(Player const* p, GuideView& out)
     out.gen = pr.gen; out.step = pr.step; out.goal = uint8(goal_idx);
     out.quest = g.quest; out.npc = g.npc; out.object = g.object; out.item = g.item; out.node = g.node;
     Pos pos = g.pos;
+    out.use_goal = g.type == GT::Work && g.t == "use";
     switch (g.type)
     {
-        case GT::Accept: out.act = GuideAct::Accept; break;
+        case GT::Accept:
+            out.act = GuideAct::Accept;
+            // Scoon 2026-12-01: a few levels short of the quest (GoalDone keeps it open up to 3 levels): grind until the level is
+            // there, natively, with the goal's timer held (it would have given the quest up after 6 minutes).
+            if (Quest const* qt = sObjectMgr->GetQuestTemplate(g.quest))
+                if (!p->SatisfyQuestMinLevel(qt, false))
+                {
+                    out.act = GuideAct::Grind;
+                    out.allow_native = true;
+                    pos.ok = false;
+                    pr.goal_since = now;
+                }
+            break;
         case GT::Turnin:
             // Not complete yet: work on it.
             out.act = p->GetQuestStatus(g.quest) == QUEST_STATUS_INCOMPLETE ? GuideAct::Work : GuideAct::Turnin;
@@ -1311,7 +2362,13 @@ void BuildView(Player const* p, GuideView& out)
                 float const d = c.pos.map == p->GetMapId() ? p->GetExactDist2dSq(c.pos.x, c.pos.y) : 1e12f;
                 if (!best || d < bd) { best = &c; bd = d; }
             }
-            if (!best) { pr.done_mask |= uint64(1) << goal_idx; out.act = GuideAct::None; break; }
+            if (!best)
+            {
+                // Scoon 2026-12-01: a profession trainer goal (Polestar "train" with a skill, e.g. Cooking at Gremlock Pilsnor) names
+                // one npc and no class candidates: go to that npc (it was skipped, and a quest that needs the skill stalled).
+                if (g.npc && g.pos.ok) { out.npc = g.npc; break; }
+                pr.done_mask |= uint64(1) << goal_idx; out.act = GuideAct::None; break;
+            }
             out.npc = best->npc; pos = best->pos;
             break;
         }
@@ -1320,8 +2377,39 @@ void BuildView(Player const* p, GuideView& out)
         case GT::SetHome: out.act = GuideAct::SetHome; break;
         case GT::Abandon: out.act = GuideAct::Abandon; pos.ok = false; break;
         case GT::Level: out.act = GuideAct::Grind; out.allow_native = true; pos.ok = false; break;
+        case GT::Buy:
+            out.act = GuideAct::Buy;
+            out.count = std::max<uint32>(1, g.count) - std::min<uint32>(std::max<uint32>(1, g.count), p->GetItemCount(g.item, false));
+            break;
         default: out.act = GuideAct::None; break;
     }
+    // Scoon 2026-12-01: an item the quest still needs that the character can make (Beer Basted Boar Ribs: a cooking recipe it knows,
+    // the ribs and the malt in its bags): the recipe and the spell focus (a fire) it needs, for idle:guide_follow to craft it.
+    if (out.act == GuideAct::Work && out.quest)
+        if (Quest const* qt = sObjectMgr->GetQuestTemplate(out.quest))
+            for (QuestObjective const& ob : qt->Objectives)
+            {
+                if (out.craft_spell) break;
+                if (ob.Type != QUEST_OBJECTIVE_ITEM || ob.ObjectID <= 0 || p->IsQuestObjectiveComplete(out.quest, ob.ID)) continue;
+                for (auto const& [spell_id, ps] : p->GetSpellMap())
+                {
+                    if (ps.state == PLAYERSPELL_REMOVED || ps.disabled) continue;
+                    SpellInfo const* si = sSpellMgr->GetSpellInfo(spell_id, DIFFICULTY_NONE);
+                    if (!si) continue;
+                    bool makes = false;
+                    for (SpellEffectInfo const& e : si->GetEffects())
+                        if (e.Effect == SPELL_EFFECT_CREATE_ITEM && e.ItemType == uint32(ob.ObjectID)) { makes = true; break; }
+                    if (!makes) continue;
+                    bool reagents = true;
+                    for (size_t i = 0; i < si->Reagent.size(); ++i)
+                        if (si->Reagent[i] > 0 && si->ReagentCount[i] > 0 && !p->HasItemCount(uint32(si->Reagent[i]), uint32(si->ReagentCount[i])))
+                        { reagents = false; break; }
+                    if (!reagents) continue;
+                    out.craft_spell = spell_id;
+                    out.craft_focus = si->RequiresSpellFocus;
+                    break;
+                }
+            }
     if (pos.ok)
     {
         out.has_pos = true; out.map = pos.map; out.x = pos.x; out.y = pos.y; out.z = pos.z;
@@ -1362,6 +2450,10 @@ void MarkGoalDone(uint64 guid, uint32 gen, uint16 step, uint8 goal)
     auto it = g_prog.find(guid);
     if (it == g_prog.end() || it->second.gen != gen || it->second.step != step || goal >= 64) return;
     it->second.done_mask |= uint64(1) << goal;
+    // A goal marked from idle:guide_follow is a give-up when its quest is still open; the rewind skips it for 20 minutes.
+    auto git = g_guides.find(it->second.guide);
+    if (git != g_guides.end() && step < git->second.steps.size() && goal < git->second.steps[step].goals.size())
+        NoteGaveUp(guid, git->second.steps[step].goals[goal].quest, uint32(GameTime::GetGameTime()));
 }
 
 std::string Enable(Player* p, std::string const& guide_id)

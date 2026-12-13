@@ -245,6 +245,18 @@ void WorldSession::HandleLogoutRequestOpcode(WorldPackets::Character::LogoutRequ
     if (!GetPlayer()->GetLootGUID().IsEmpty())
         GetPlayer()->SendLootReleaseAll();
 
+    // Scoon (Polestar patch): the client asks to log out after 30 min without keyboard / mouse input. While the bot logic plays
+    // this character (`.playerbot self go`), that is refused: the character is busy, not idle. A logout the player asks for still works.
+    if (logoutRequest.IdleLogout && IsIdleLogoutBlocked())
+    {
+        WorldPackets::Character::LogoutResponse refused;
+        refused.LogoutResult = 1;
+        refused.Instant = false;
+        SendPacket(refused.Write());
+        SetLogoutStartTime(0);
+        return;
+    }
+
     bool instantLogout = GetPlayer()->IsInFlight();
     if (!logoutRequest.IdleLogout)
         instantLogout |= (GetPlayer()->HasPlayerFlag(PLAYER_FLAGS_RESTING) && !GetPlayer()->IsInCombat())

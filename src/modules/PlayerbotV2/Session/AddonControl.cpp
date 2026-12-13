@@ -9,6 +9,7 @@
 #include "Bot/BotRng.h"
 #include "Bot/BotSnapshot.h"
 #include "Bot/BotTypes.h"
+#include "Bot/Guide/GuideFollower.h"   // self-bot session, questing hold (Scoon's Polestar patch)
 #include "Threading/TickScheduler.h"
 #include "Diagnostics/PerfCounters.h"
 #include "Creator/BotCreatorService.h"

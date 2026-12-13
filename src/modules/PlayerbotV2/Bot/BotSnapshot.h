@@ -14,7 +14,7 @@
 #include "OwnerPicks.h"
 #include "Raid/RaidOrder.h"
 #include "Quest/CompanionQuest.h"   // CompanionQuestState (companion_quest)
-#include "Guide/GuideView.h"         // GuideView (guide) - Polestar guide follower
+#include "Bot/Guide/GuideView.h"         // GuideView (guide) - Polestar guide follower
 #include <algorithm>
 #include <array>
 #include <string>
@@ -2963,6 +2963,7 @@ struct BotSnapshot
     bool self_leads_group = false;   // the self bot leads its group: it wanders to quest hubs and its group follows
     bool self_zone_fits = false;     // the zone it stands in fits its level (classic 1.12 range -2/+3): it may bind its hearth here
     bool self_home_fits = false;     // its hearth is bound in a zone that fits its level (or a capital)
+    bool self_crafting = false;      // craft mode is crafting / walking to its station: the idle rules hold (Guide/CraftMode)
     std::string self_dest;           // where a self bot's relocation goes (a hub or a levelling town), for its announcements
     // The bot is in a group with a player who controls it although it has no owner in that group: a world bot the player invited
     // (or a companion whose owner is not in the group). Same duty as a companion: it does what the group does, no errands, and the
@@ -3303,6 +3304,7 @@ struct BotSnapshot
         self_zone_fits = false;
         self_home_fits = false;
         self_dest.clear();
+        self_crafting = false;
         led_by_player = false;
         controller_guid = ObjectGuid::Empty;
         no_tag_stance = false;

@@ -1045,7 +1045,9 @@ bool MaintainContextTalents(BotSnapshotView const& s, BotAI& ai,
     // A player's own character keeps the talents its player bought (none of the three talent rules touch it; an owner's "talents"
     // order still does). Each summon is a new bot logic, so this rule re-bought the build of the pinned spec over the player's own on
     // every summon (RU general 11-21, Alex Black Cat: a protection paladin and a discipline priest re-talented each time).
-    if (s.raw().players_own_character) return false;
+    // Scoon 2026-12-02: a self bot that plays itself (own questing or a Polestar guide on) spends its talent points as it levels,
+    // like any bot; a held self bot leaves its player's talents alone.
+    if (s.raw().players_own_character && !(s.raw().self_bot && (s.raw().self_roam || s.raw().guide.active))) return false;
     if (s.in_combat()) return false;
     if (s.is_casting()) return false;
     auto const& raw = s.raw();
@@ -1087,7 +1089,8 @@ bool MaintainContextTalents(BotSnapshotView const& s, BotAI& ai,
 bool MaintainStarterTalents(BotSnapshotView const& s, BotAI& ai,
                             BotIntentEmitter& emit)
 {
-    if (s.raw().players_own_character) return false;   // its player's talents (MaintainContextTalents)
+    if (s.raw().players_own_character && !(s.raw().self_bot && (s.raw().self_roam || s.raw().guide.active)))
+        return false;   // its player's talents (MaintainContextTalents); a self bot playing itself spends them (Scoon)
     if (s.in_combat()) return false;
     if (s.is_casting()) return false;
     // Specs + talents start at L10 (retail): below that there is no trait
@@ -1122,7 +1125,8 @@ bool MaintainStarterTalents(BotSnapshotView const& s, BotAI& ai,
 bool MaintainStarterTalentsExtend(BotSnapshotView const& s, BotAI& ai,
                                   BotIntentEmitter& emit)
 {
-    if (s.raw().players_own_character) return false;   // its player's talents (MaintainContextTalents)
+    if (s.raw().players_own_character && !(s.raw().self_bot && (s.raw().self_roam || s.raw().guide.active)))
+        return false;   // its player's talents (MaintainContextTalents); a self bot playing itself spends them (Scoon)
     if (s.in_combat()) return false;
     if (s.is_casting()) return false;
     if (!s.is_starter_build()) return false;
@@ -18903,7 +18907,8 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
             // claiming the dispatch slot every tick.
             // (No Passive gate: quest kills are mandatory work, not optional
             // aggression — see combat_capable above.)
-            if (hp_above_engage_gate)
+            // Scoon 2026-12-01: not while a self bot's Polestar guide steers (its Work step walks to targets / objects / camps).
+            if (hp_above_engage_gate && !(s.raw().self_bot && s.raw().guide.active && !s.raw().guide.allow_native && s.raw().guide.act != GuideAct::Grind && s.raw().guide.act != GuideAct::None))
             {
                 NearbyUnit const* walk_target = nullptr;
                 float walk_distSq = 1e9f;
@@ -19706,8 +19711,10 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
         // Gates: same map only (cross-map ender uses idle:travel_plan); quest
         // state == 1 (complete); not in combat/casting/mounted; skip when
         // quest_turnins[] is already non-empty (close-approach handled elsewhere).
+        // Scoon 2026-12-01: not while a self bot's Polestar guide steers: it walked to the nearest finished quest's ender while the
+        // guide walked to the turn-in of its own step, and the two pulled the bot back and forth.
         if (!s.in_combat() && !s.is_casting() && !s.raw().movement.is_mounted &&
-            s.raw().quest_discovery.quest_turnins.empty())
+            s.raw().quest_discovery.quest_turnins.empty() && !(s.raw().self_bot && s.raw().guide.active && !s.raw().guide.allow_native && s.raw().guide.act != GuideAct::Grind && s.raw().guide.act != GuideAct::None))
         {
             const uint32 my_map = s.map_id();
             float best_ender_dsq = std::numeric_limits<float>::infinity();

@@ -1086,6 +1086,9 @@ class TC_GAME_API WorldSession
 
         /// Is the user engaged in a log out process?
         bool isLogingOut() const { return _logoutTime || m_playerLogout; }
+        // Scoon (Polestar patch): the client's 30 min idle logout is refused while the bot logic plays this character (self-bot questing).
+        void SetIdleLogoutBlocked(bool blocked) { _idleLogoutBlocked = blocked; }
+        bool IsIdleLogoutBlocked() const { return _idleLogoutBlocked; }
 
         /// Engage the logout process for the user
         void SetLogoutStartTime(time_t requestTime)
@@ -2136,6 +2139,7 @@ class TC_GAME_API WorldSession
         void StartShopPurchase(uint32 clientToken, uint32 productId, ObjectGuid target, uint32 transferRealmAddress);
 
         time_t _logoutTime;
+        bool _idleLogoutBlocked = false;                    // Scoon (Polestar patch): see SetIdleLogoutBlocked
         bool m_inQueue;                                     // session wait in auth.queue
         ObjectGuid m_playerLoading;                         // code processed in LoginPlayer
         bool m_playerLogout;                                // code processed in LogoutPlayer

@@ -26,9 +26,39 @@ void Reload();
 
 // World thread: fill `out` for this character (out.active stays false when it has no guide on).
 void BuildView(Player const* p, GuideView& out);
+// Scoon 2026-12-13: fills out.qt_* / out.qs_* for a Work goal: the nearest live quest-target creature within 200 y, else the nearest
+// spawn point of one on the map (skipping spots marked searched). World thread, after BuildView, with the snapshot's quest log.
+void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out);
+// The bot looked at a spawn point and found nothing: every spawn point within 100 y of where it stands (x, y) is not offered again
+// for 3 minutes, so the next search is in another part of the quest area.
+// Scoon 2026-12-13: the quest log drives. After BuildView: an open quest in the log (nearest kill / collect / object spawn, or a
+// finished quest's turn-in npc, turn-ins first) replaces the guide's goal, unless the guide is at a town step (accept, turn-in,
+// trainer) within 120 y. With nothing workable in the log the guide's step runs (accepts, trainers, flights).
+void LogPick(Player const* p, BotSnapshot const& s, GuideView& out);
+void LogGaveUp(uint64 guid, uint32 quest);   // a log-mode quest given up (no mob for 3 min, nobody at the turn-in): 20 min off
+void QuestSpawnSearched(uint64 guid, float x, float y);
 
 // Bot-logic side: a goal the follower did (trainer visit, hearth bind, flight) counts as done.
 void MarkGoalDone(uint64 guid, uint32 gen, uint16 step, uint8 goal);
+// Scoon 2026-12-02: the riding / mount errand found nobody there: not tried again for 30 minutes.
+void ErrandFailed(uint64 guid);
+// Scoon 2026-12-13: vendor runs. Bags full (with greys to sell) or gear under 20%: the guide drops its quest and walks to the nearest
+// friendly vendor on the map (a repairer when gear is breaking), sells and repairs, then goes back to the guide.
+void VendorErrandDone(uint64 guid);                     // sold / repaired: no vendor run for 10 minutes
+void VendorErrandFailed(uint64 guid, float x, float y); // that vendor could not be reached or was not there: skipped for 30 minutes
+// Scoon 2026-12-06: headless self-play. A character played by the self-bot logic with no client logged in (a headless bot session),
+// so the test loop can restart the server and the character carries on. `.playerbot selfplay <name> [off]` (console / SOAP) and
+// Playerbot.SelfPlay.Characters = "Name1,Name2" (logged in and started one minute after the server is up).
+bool IsHeadlessSelf(uint64 guid);
+bool SelfDriven(Player const* p);   // the self-bot logic drives this character: its own client, or headless self-play
+std::string SelfPlayStart(std::string const& name);
+std::string SelfPlayStop(std::string const& name);
+void SelfPlayBoot();                // world thread, cheap; logs in the configured characters once, a minute after start
+// Scoon 2026-12-02: bags low / gear breaking (`low`): true while the guide should stand aside for the native vendor walk. After 3 minutes
+// of it (a vendor it can't path to: it ran back and forth around one) the guide takes over again for 15 minutes.
+bool VendorYield(uint64 guid, bool low, uint32 now_ms);
+// Riding / mount errand: not looked at again for `seconds` (after a try at the trainer / vendor).
+void ErrandWait(uint64 guid, uint32 seconds);
 
 // Commands (world thread). Return a line for the player.
 std::string Enable(Player* p, std::string const& guide_id);   // empty id = pick the guide for the character's race and level

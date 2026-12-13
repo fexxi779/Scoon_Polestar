@@ -7670,6 +7670,23 @@ Result API::loot_corpse(ObjectGuid corpse, bool quest_items_only)
         if (it->is_looted)                 { ++dbg_looted;  continue; }
         if (ffaItem && ffaItem->is_looted) { ++dbg_looted;  continue; }
         if (it->is_blocked) { ++dbg_blocked; continue; }
+        // Scoon 2026-12-02 (Polestar patch): a questing self bot (a real client with the bot logic) with 4 or fewer free bag slots
+        // leaves junk on the corpse: greys, and white weapons / armor (vendor fodder). It keeps gold, quest items, anything green or
+        // better, profession goods (cloth, ore, herbs, leather, meat: trade goods, reagents, recipes), food and drink, and junk that
+        // only adds to a stack it already carries. The skipped items count as taken, so the corpse clears and the loot drain moves on.
+        if (p_->GetSession() && !p_->GetSession()->IsBot() && p_->GetFreeInventorySlotCount() <= 4)
+            if (ItemTemplate const* jt = sObjectMgr->GetItemTemplate(it->itemid))
+                if ((jt->GetQuality() == ITEM_QUALITY_POOR
+                     || (jt->GetQuality() == ITEM_QUALITY_NORMAL && (jt->GetClass() == ITEM_CLASS_WEAPON || jt->GetClass() == ITEM_CLASS_ARMOR)))
+                    && jt->GetClass() != ITEM_CLASS_QUEST && !p_->HasQuestForItem(it->itemid)
+                    && !(jt->GetMaxStackSize() > 1 && p_->GetItemCount(it->itemid, false) > 0))
+                {
+                    it->is_looted = true;
+                    if (ffaItem) ffaItem->is_looted = true;
+                    if (loot->unlootedCount) --loot->unlootedCount;
+                    TC_LOG_INFO("playerbot.v2", "[loot_skip_junk] {} leaves {} x{} (bags nearly full)", p_->GetName(), it->itemid, uint32(it->count));
+                    continue;
+                }
         // Pre-check space so an un-storable item is reported (and skipped
         // cleanly) instead of silently leaving the corpse un-looted.
         ItemPosCountVec dest;

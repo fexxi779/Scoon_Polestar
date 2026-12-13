@@ -583,7 +583,9 @@ bool EquipUpgradeGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView con
     // real full-bag blocker is idle:vendor_sell_trash, which is quest-aware.
     // A bot in a player's group runs no quest rules (IdleRuleRegistry::tick skips them), so its quest list must not hold this
     // rule back: with it, a grouped bot never wore a piece it was traded (Gremloc 11-08).
-    if (s.has_actionable_quest() && !s.is_led_by_player())
+    // Scoon 2026-12-01: not for a questing self bot (Polestar patch): it always has a quest to do, so it never wore an upgrade. Its
+    // guide gives this rule a look every 10 s (IdleRule.cpp), and the swap takes a second.
+    if (s.has_actionable_quest() && !s.is_led_by_player() && !s.raw().self_bot)
     {
         if (ai.pending_equip_upgrade_at_ms() != 0)
             ai.set_pending_equip_upgrade_at_ms(0);

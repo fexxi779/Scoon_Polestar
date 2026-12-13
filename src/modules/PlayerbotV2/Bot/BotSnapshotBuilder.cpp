@@ -1,5 +1,6 @@
 ﻿#include "BotSnapshotBuilder.h"
-#include "Guide/GuideFollower.h"   // Polestar guide follower (Scoon's Polestar patch)
+#include "Bot/Guide/GuideFollower.h"   // Polestar guide follower (Scoon's Polestar patch)
+#include "Bot/Guide/CraftMode.h"       // self-bot craft mode (Scoon)
 #include "BotRegistry.h"
 #include "CreatureGroups.h"   // FormationMgr: a mob's formation and its assist flags
 #include "GroupControl.h"
@@ -139,7 +140,8 @@ static bool SelfZoneFitsLevel(uint32 zone, uint8 level)
 // counters for the summary). World thread.
 static void FillSelfBotState(Player const* p, BotSnapshot* snap)
 {
-    snap->self_bot  = p->GetSession() && !p->GetSession()->IsBot();
+    ::Playerbot::Guide::SelfPlayBoot();   // Scoon 2026-12-06: Playerbot.SelfPlay.Characters, once, a minute after start
+    snap->self_bot  = ::Playerbot::Guide::SelfDriven(p);   // its own client, or headless self-play
     if (!snap->self_bot) return;
     uint64 const guid = p->GetGUID().GetCounter();
     ::Playerbot::Guide::SelfTick(const_cast<Player*>(p));
@@ -152,6 +154,7 @@ static void FillSelfBotState(Player const* p, BotSnapshot* snap)
     if (AreaTableEntry const* a = sAreaTableStore.LookupEntry(home_zone))
         if (a->ParentAreaID) home_zone = a->ParentAreaID;
     snap->self_home_fits = ::Playerbot::V2::World::IsVanillaCapitalZone(home_zone) || SelfZoneFitsLevel(home_zone, level);
+    snap->self_crafting = ::Playerbot::Craft::Busy(guid);
 }
 
 
@@ -6499,6 +6502,8 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
         // Polestar guide follower (Scoon's Polestar patch): the guide's current step, before the picker and the offer scan
         // read it. Inactive (reset) for every character without `.playerbot self guide on`.
         ::Playerbot::Guide::BuildView(p, snap->guide);
+        ::Playerbot::Guide::LogPick(p, *snap, snap->guide);          // Scoon 2026-12-13: the quest log drives
+        ::Playerbot::Guide::FindQuestMobs(p, *snap, snap->guide);   // Scoon 2026-12-13: 200 y scan, then spawn points
         GuideView const& guide_view = snap->guide;
         bool best_same_map_guide = false;   // the chosen same-map objective is one of the guide's focus quests
         // bot_ai is the build-target's pre-resolved bot logic (function parameter).
