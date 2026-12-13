@@ -1,5 +1,6 @@
 // GuideFollower - Polestar leveling guides for the self-bot (Scoon's Polestar patch). See GuideFollower.h.
 
+#include "PhasingHandler.h"
 #include "Bot/Guide/GuideFollower.h"
 #include "Bot/Guide/GuideView.h"
 #include "Bot/Guide/CraftMode.h"
@@ -1524,29 +1525,39 @@ std::vector<uint32> WantedEntries(BotSnapshot const& s, uint32 quest, std::vecto
 }
 
 std::mutex g_spawn_mx;
-std::unordered_map<uint32, std::vector<std::array<float, 4>>> g_spawns_by_entry;   // entry -> (map, x, y, z), lazily
+std::unordered_map<uint32, std::vector<std::array<float, 7>>> g_spawns_by_entry;   // entry -> (map, x, y, z), lazily
 std::unordered_map<uint64, std::vector<std::pair<std::array<float, 2>, uint32>>> g_searched;   // guid -> (x,y), until (game s)
 
-std::vector<std::array<float, 4>> const& SpawnsOf(uint32 entry)
+// Scoon 2026-12-13: a spawn this character's phase shows. Zephras Isle phases by faction: the other side's copy of a quest giver
+// stood in the cache too, and the turn-in walk went for a spot the bot can't see or reach (Wet ran back and forth below a cliff).
+bool SpawnPhaseOk(Player const* p, std::array<float, 7> const& sp)
+{
+    if (sp[4] == 0.f && sp[5] == 0.f && sp[6] == 0.f) return true;
+    return PhasingHandler::InDbPhaseShift(p, uint8(sp[4]), uint16(sp[5]), uint32(sp[6]));
+}
+
+std::vector<std::array<float, 7>> const& SpawnsOf(uint32 entry)
 {
     auto it = g_spawns_by_entry.find(entry);
     if (it != g_spawns_by_entry.end()) return it->second;
-    std::vector<std::array<float, 4>> v;
+    std::vector<std::array<float, 7>> v;
     for (auto const& [spawn_id, data] : sObjectMgr->GetAllCreatureData())
         if (data.id == entry)
-            v.push_back({ float(data.mapId), data.spawnPoint.GetPositionX(), data.spawnPoint.GetPositionY(), data.spawnPoint.GetPositionZ() });
+            v.push_back({ float(data.mapId), data.spawnPoint.GetPositionX(), data.spawnPoint.GetPositionY(), data.spawnPoint.GetPositionZ(),
+                          float(data.phaseUseFlags), float(data.phaseId), float(data.phaseGroup) });
     return g_spawns_by_entry.emplace(entry, std::move(v)).first->second;
 }
 
-std::unordered_map<uint32, std::vector<std::array<float, 4>>> g_go_spawns_by_entry;
-std::vector<std::array<float, 4>> const& GoSpawnsOf(uint32 entry)
+std::unordered_map<uint32, std::vector<std::array<float, 7>>> g_go_spawns_by_entry;
+std::vector<std::array<float, 7>> const& GoSpawnsOf(uint32 entry)
 {
     auto it = g_go_spawns_by_entry.find(entry);
     if (it != g_go_spawns_by_entry.end()) return it->second;
-    std::vector<std::array<float, 4>> v;
+    std::vector<std::array<float, 7>> v;
     for (auto const& [spawn_id, data] : sObjectMgr->GetAllGameObjectData())
         if (data.id == entry)
-            v.push_back({ float(data.mapId), data.spawnPoint.GetPositionX(), data.spawnPoint.GetPositionY(), data.spawnPoint.GetPositionZ() });
+            v.push_back({ float(data.mapId), data.spawnPoint.GetPositionX(), data.spawnPoint.GetPositionY(), data.spawnPoint.GetPositionZ(),
+                          float(data.phaseUseFlags), float(data.phaseId), float(data.phaseGroup) });
     return g_go_spawns_by_entry.emplace(entry, std::move(v)).first->second;
 }
 
@@ -1592,12 +1603,12 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
     struct Best { bool ok = false; float d = 0.f; GuideAct act = GuideAct::None; uint32 quest = 0, npc = 0, object = 0; float x = 0, y = 0, z = 0; } best;
     {
     std::lock_guard<std::mutex> lk(g_spawn_mx);
-    auto nearest = [&](std::vector<std::array<float, 4>> const& v, float& d, std::array<float, 4>& at)
+    auto nearest = [&](std::vector<std::array<float, 7>> const& v, float& d, std::array<float, 7>& at)
     {
         bool found = false;
         for (auto const& sp : v)
         {
-            if (uint32(sp[0]) != map) continue;
+            if (uint32(sp[0]) != map || !SpawnPhaseOk(p, sp)) continue;
             float const dd = p->GetExactDist2d(sp[1], sp[2]);
             if (dd > 2000.f) continue;
             if (!found || dd < d) { d = dd; at = sp; found = true; }
@@ -1612,14 +1623,14 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
         {
             for (auto const& [qid, entry] : sObjectMgr->GetCreatureQuestInvolvedRelationReverseBounds(q.quest_id))
             {
-                float d = 0.f; std::array<float, 4> at{};
+                float d = 0.f; std::array<float, 7> at{};
                 if (!nearest(SpawnsOf(entry), d, at)) continue;
                 d -= 150.f;   // turn-ins first
                 if (!best.ok || d < best.d) best = Best{ true, d, GuideAct::Turnin, q.quest_id, entry, 0, at[1], at[2], at[3] };
             }
             for (auto const& [qid, entry] : sObjectMgr->GetGOQuestInvolvedRelationReverseBounds(q.quest_id))
             {
-                float d = 0.f; std::array<float, 4> at{};
+                float d = 0.f; std::array<float, 7> at{};
                 if (!nearest(GoSpawnsOf(entry), d, at)) continue;
                 d -= 150.f;
                 if (!best.ok || d < best.d) best = Best{ true, d, GuideAct::Turnin, q.quest_id, 0, entry, at[1], at[2], at[3] };
@@ -1631,17 +1642,20 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
         std::vector<uint32> const mobs = WantedEntries(s, q.quest_id, &go);
         for (uint32 e : mobs)
         {
-            float d = 0.f; std::array<float, 4> at{};
+            float d = 0.f; std::array<float, 7> at{};
             if (nearest(SpawnsOf(e), d, at) && (!best.ok || d < best.d)) best = Best{ true, d, GuideAct::Work, q.quest_id, 0, 0, at[1], at[2], at[3] };
         }
         for (uint32 e : go)
         {
-            float d = 0.f; std::array<float, 4> at{};
+            float d = 0.f; std::array<float, 7> at{};
             if (nearest(GoSpawnsOf(e), d, at) && (!best.ok || d < best.d)) best = Best{ true, d, GuideAct::Work, q.quest_id, 0, 0, at[1], at[2], at[3] };
         }
     }
     }
     if (!best.ok) return;
+    // The guide hands in this very quest: its spot (Polestar's, where players find the npc) over the raw spawn point.
+    if (best.act == GuideAct::Turnin && out.act == GuideAct::Turnin && out.quest == best.quest && out.has_pos && out.map == map)
+        return;
     {
         // The guide's goal clock waits while the quest log drives (its goal would time out and be skipped meanwhile).
         std::lock_guard<std::mutex> lk(g_mx);
@@ -1752,11 +1766,11 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
     uint32 const now = uint32(GameTime::GetGameTime());
     std::lock_guard<std::mutex> lk(g_spawn_mx);
     float sd = 0.f;
-    auto consider = [&](std::vector<std::array<float, 4>> const& spawns, uint32 e)
+    auto consider = [&](std::vector<std::array<float, 7>> const& spawns, uint32 e)
     {
         for (auto const& sp : spawns)
         {
-            if (uint32(sp[0]) != p->GetMapId()) continue;
+            if (uint32(sp[0]) != p->GetMapId() || !SpawnPhaseOk(p, sp)) continue;
             if (Searched(guid, sp[1], sp[2], now)) continue;
             float const d = p->GetExactDist2dSq(sp[1], sp[2]);
             if (d > 1500.f * 1500.f) continue;   // the other end of the continent is not this goal's camp
@@ -1945,7 +1959,8 @@ void ErrandFailed(uint64 guid) { ErrandWait(guid, 1800); }
 // ---- Scoon 2026-12-13: vendor runs ----
 namespace
 {
-struct VendorSpot { uint32 entry = 0; uint32 map = 0; float x = 0, y = 0, z = 0; uint32 faction = 0; bool repair = false; };
+struct VendorSpot { uint32 entry = 0; uint32 map = 0; float x = 0, y = 0, z = 0; uint32 faction = 0; bool repair = false;
+                   uint8 phase_flags = 0; uint16 phase_id = 0; uint32 phase_group = 0; };
 std::vector<VendorSpot> g_vendor_spots;
 bool g_vendor_built = false;
 std::mutex g_vendor_mx;
@@ -1965,6 +1980,7 @@ void BuildVendorSpots()
         VendorSpot v;
         v.entry = data.id; v.map = data.mapId; v.faction = ct->faction; v.repair = (ct->npcflag & UNIT_NPC_FLAG_REPAIR) != 0;
         v.x = data.spawnPoint.GetPositionX(); v.y = data.spawnPoint.GetPositionY(); v.z = data.spawnPoint.GetPositionZ();
+        v.phase_flags = data.phaseUseFlags; v.phase_id = uint16(data.phaseId); v.phase_group = data.phaseGroup;
         g_vendor_spots.push_back(v);
     }
     TC_LOG_INFO("playerbot.v2", "[guide] vendor runs: {} vendor spawns", g_vendor_spots.size());
@@ -2015,6 +2031,7 @@ bool PickVendorErrand(Player const* p, GuideView& out)
     for (VendorSpot const& v : g_vendor_spots)
     {
         if (v.map != p->GetMapId() || (broken && !v.repair) || !FriendlyTo(p, v.faction)) continue;
+        if ((v.phase_flags || v.phase_id || v.phase_group) && !PhasingHandler::InDbPhaseShift(p, v.phase_flags, v.phase_id, v.phase_group)) continue;
         bool skip = false;
         for (auto const& b : bad)
             if (std::fabs(b.first[0] - v.x) < 5.f && std::fabs(b.first[1] - v.y) < 5.f) { skip = true; break; }
