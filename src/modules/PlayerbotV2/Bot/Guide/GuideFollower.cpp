@@ -1525,7 +1525,8 @@ std::vector<uint32> WantedEntries(BotSnapshot const& s, uint32 quest, std::vecto
 }
 
 std::mutex g_spawn_mx;
-std::unordered_map<uint32, std::vector<std::array<float, 7>>> g_spawns_by_entry;   // entry -> (map, x, y, z), lazily
+std::unordered_map<uint32, std::vector<std::array<float, 7>>> g_spawns_by_entry;      // entry -> (map, x, y, z, phase flags, id, group)
+std::unordered_map<uint32, std::vector<std::array<float, 7>>> g_go_spawns_by_entry;   // same for game objects
 std::unordered_map<uint64, std::vector<std::pair<std::array<float, 2>, uint32>>> g_searched;   // guid -> (x,y), until (game s)
 
 // Scoon 2026-12-13: a spawn this character's phase shows. Zephras Isle phases by faction: the other side's copy of a quest giver
@@ -1536,29 +1537,39 @@ bool SpawnPhaseOk(Player const* p, std::array<float, 7> const& sp)
     return PhasingHandler::InDbPhaseShift(p, uint8(sp[4]), uint16(sp[5]), uint32(sp[6]));
 }
 
-std::vector<std::array<float, 7>> const& SpawnsOf(uint32 entry)
+// Scoon 2026-12-13: one index, entry -> spawns, built in a single walk over the creature and GO tables on first use (under g_spawn_mx).
+// It was a full walk of GetAllCreatureData per new entry; LogPick asks for a dozen entries at once, and Wet's first snapshot with a
+// full quest log took 85-115 ms. Entries without spawns get the shared empty list.
+bool g_spawn_index_built = false;
+std::vector<std::array<float, 7>> const g_no_spawns;
+
+void BuildSpawnIndex()   // g_spawn_mx held
 {
-    auto it = g_spawns_by_entry.find(entry);
-    if (it != g_spawns_by_entry.end()) return it->second;
-    std::vector<std::array<float, 7>> v;
+    if (g_spawn_index_built) return;
+    g_spawn_index_built = true;
+    uint32 const t0 = getMSTime();
     for (auto const& [spawn_id, data] : sObjectMgr->GetAllCreatureData())
-        if (data.id == entry)
-            v.push_back({ float(data.mapId), data.spawnPoint.GetPositionX(), data.spawnPoint.GetPositionY(), data.spawnPoint.GetPositionZ(),
-                          float(data.phaseUseFlags), float(data.phaseId), float(data.phaseGroup) });
-    return g_spawns_by_entry.emplace(entry, std::move(v)).first->second;
+        g_spawns_by_entry[data.id].push_back({ float(data.mapId), data.spawnPoint.GetPositionX(), data.spawnPoint.GetPositionY(),
+                                               data.spawnPoint.GetPositionZ(), float(data.phaseUseFlags), float(data.phaseId), float(data.phaseGroup) });
+    for (auto const& [spawn_id, data] : sObjectMgr->GetAllGameObjectData())
+        g_go_spawns_by_entry[data.id].push_back({ float(data.mapId), data.spawnPoint.GetPositionX(), data.spawnPoint.GetPositionY(),
+                                                  data.spawnPoint.GetPositionZ(), float(data.phaseUseFlags), float(data.phaseId), float(data.phaseGroup) });
+    TC_LOG_INFO("playerbot.v2", "[guide] spawn index: {} creature entries, {} object entries in {} ms", g_spawns_by_entry.size(),
+                g_go_spawns_by_entry.size(), GetMSTimeDiffToNow(t0));
 }
 
-std::unordered_map<uint32, std::vector<std::array<float, 7>>> g_go_spawns_by_entry;
-std::vector<std::array<float, 7>> const& GoSpawnsOf(uint32 entry)
+std::vector<std::array<float, 7>> const& SpawnsOf(uint32 entry)   // g_spawn_mx held
 {
+    BuildSpawnIndex();
+    auto it = g_spawns_by_entry.find(entry);
+    return it != g_spawns_by_entry.end() ? it->second : g_no_spawns;
+}
+
+std::vector<std::array<float, 7>> const& GoSpawnsOf(uint32 entry)   // g_spawn_mx held
+{
+    BuildSpawnIndex();
     auto it = g_go_spawns_by_entry.find(entry);
-    if (it != g_go_spawns_by_entry.end()) return it->second;
-    std::vector<std::array<float, 7>> v;
-    for (auto const& [spawn_id, data] : sObjectMgr->GetAllGameObjectData())
-        if (data.id == entry)
-            v.push_back({ float(data.mapId), data.spawnPoint.GetPositionX(), data.spawnPoint.GetPositionY(), data.spawnPoint.GetPositionZ(),
-                          float(data.phaseUseFlags), float(data.phaseId), float(data.phaseGroup) });
-    return g_go_spawns_by_entry.emplace(entry, std::move(v)).first->second;
+    return it != g_go_spawns_by_entry.end() ? it->second : g_no_spawns;
 }
 
 bool Searched(uint64 guid, float x, float y, uint32 now)
@@ -1571,18 +1582,86 @@ bool Searched(uint64 guid, float x, float y, uint32 now)
         if ((e.first[0] - x) * (e.first[0] - x) + (e.first[1] - y) * (e.first[1] - y) < 100.f * 100.f) return true;   // 100 y round the spot it looked from
     return false;
 }
+
+// Scoon 2026-12-13: per-bot caches for LogPick and FindQuestMobs. Snapshots build every 100-600 ms per bot (tier period) on the map
+// threads; the quest log pick and the 200 y scans only need doing every ~2 s, or at once when something they depend on changed.
+// Keyed by the bot's guid counter, under g_scan_mx (snapshots of bots on different maps build on different threads), swept of bots
+// not seen for 2 minutes so logged-out bots don't pile up.
+constexpr uint32 kGuideScanMs = 2000;
+
+struct LogBest { bool ok = false; float d = 0.f; GuideAct act = GuideAct::None; uint32 quest = 0, npc = 0, object = 0; float x = 0, y = 0, z = 0; };
+
+struct LogPickCache
+{
+    uint32 at_ms = 0, used_ms = 0;
+    uint64 sig = 0;                  // QuestLogSig when picked
+    LogBest best;
+};
+
+struct MobScanCache
+{
+    uint32 at_ms = 0, used_ms = 0;
+    uint32 quest = 0, map = 0;
+    ObjectGuid qt_guid; uint32 qt_entry = 0;
+    ObjectGuid qo_guid; uint32 qo_entry = 0;
+    bool qs_set = false; float qs_x = 0.f, qs_y = 0.f, qs_z = 0.f; uint32 qs_entry = 0;
+};
+
+struct PerfNote { uint32 at_ms = 0, used_ms = 0, n = 0, max_view = 0, max_log = 0, max_mobs = 0; };
+
+std::mutex g_scan_mx;
+std::unordered_map<uint64, LogPickCache> g_log_pick;
+std::unordered_map<uint64, MobScanCache> g_mob_scan;
+std::unordered_map<uint64, PerfNote> g_perf_note;
+uint32 g_scan_swept_ms = 0;
+
+void SweepScanCachesLocked(uint32 now_ms)   // g_scan_mx held
+{
+    if (g_scan_swept_ms && getMSTimeDiff(g_scan_swept_ms, now_ms) < 60 * IN_MILLISECONDS) return;
+    g_scan_swept_ms = now_ms ? now_ms : 1;
+    auto sweep = [&](auto& m)
+    {
+        for (auto it = m.begin(); it != m.end();)
+            it = getMSTimeDiff(it->second.used_ms, now_ms) > 120 * IN_MILLISECONDS ? m.erase(it) : std::next(it);
+    };
+    sweep(g_log_pick);
+    sweep(g_mob_scan);
+    sweep(g_perf_note);
+}
+
+// What LogPick's choice depends on in the snapshot: quest ids, states, flags, objective progress, plus the map and the level.
+uint64 QuestLogSig(BotSnapshot const& s, uint32 map, uint32 level)
+{
+    uint64 h = 1469598103934665603ull;
+    auto mix = [&](uint64 v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+    mix(map); mix(level);
+    for (auto const& q : s.quest_log.quests)
+    {
+        mix(q.quest_id); mix(q.state); mix(q.flags); mix(q.unachievable);
+        for (auto const& o : q.objectives) { mix(o.id); mix(uint32(o.progress)); }
+    }
+    return h;
+}
 } // namespace
 
 void QuestSpawnSearched(uint64 guid, float x, float y)
 {
-    std::lock_guard<std::mutex> lk(g_spawn_mx);
-    g_searched[guid].push_back({ std::array<float, 2>{ x, y }, uint32(GameTime::GetGameTime()) + 180 });
+    {
+        std::lock_guard<std::mutex> lk(g_spawn_mx);
+        g_searched[guid].push_back({ std::array<float, 2>{ x, y }, uint32(GameTime::GetGameTime()) + 180 });
+    }
+    std::lock_guard<std::mutex> lk(g_scan_mx);   // Scoon 2026-12-13: the cached spawn point may be one just searched: pick again
+    g_mob_scan.erase(guid);
 }
 
 void LogGaveUp(uint64 guid, uint32 quest)
 {
-    std::lock_guard<std::mutex> lk(g_mx);
-    NoteGaveUp(guid, quest, uint32(GameTime::GetGameTime()));
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        NoteGaveUp(guid, quest, uint32(GameTime::GetGameTime()));
+    }
+    std::lock_guard<std::mutex> lk(g_scan_mx);   // Scoon 2026-12-13: the cached pick may be the quest just given up: pick again
+    g_log_pick.erase(guid);
 }
 
 void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
@@ -1593,14 +1672,33 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
     if (town && (!out.has_pos || (out.map == p->GetMapId() && p->GetExactDist2d(out.x, out.y) < 120.f))) return;
     uint64 const guid = p->GetGUID().GetCounter();
     uint32 const now = uint32(GameTime::GetGameTime());
+    uint32 const map = p->GetMapId();
+    using Best = LogBest;
+    Best best;
+    // Scoon 2026-12-13: the pick is redone every ~2 s, or at once when the quest log (or map / level) changed or a quest was given up
+    // (LogGaveUp drops the cache); in between the last pick is applied again.
+    uint32 const now_ms = getMSTime();
+    uint64 const sig = QuestLogSig(s, map, p->GetLevel());
+    bool cached = false;
+    {
+        std::lock_guard<std::mutex> lk(g_scan_mx);
+        SweepScanCachesLocked(now_ms);
+        auto it = g_log_pick.find(guid);
+        if (it != g_log_pick.end() && it->second.sig == sig && getMSTimeDiff(it->second.at_ms, now_ms) < kGuideScanMs)
+        {
+            best = it->second.best;
+            it->second.used_ms = now_ms;
+            cached = true;
+        }
+    }
+    if (!cached)
+    {
     std::unordered_map<uint32, uint32> gave;
     {
         std::lock_guard<std::mutex> lk(g_mx);
         auto it = g_gaveup.find(guid);
         if (it != g_gaveup.end()) gave = it->second;
     }
-    uint32 const map = p->GetMapId();
-    struct Best { bool ok = false; float d = 0.f; GuideAct act = GuideAct::None; uint32 quest = 0, npc = 0, object = 0; float x = 0, y = 0, z = 0; } best;
     {
     std::lock_guard<std::mutex> lk(g_spawn_mx);
     auto nearest = [&](std::vector<std::array<float, 7>> const& v, float& d, std::array<float, 7>& at)
@@ -1651,6 +1749,12 @@ void LogPick(Player const* p, BotSnapshot const& s, GuideView& out)
             if (nearest(GoSpawnsOf(e), d, at) && (!best.ok || d < best.d)) best = Best{ true, d, GuideAct::Work, q.quest_id, 0, 0, at[1], at[2], at[3] };
         }
     }
+    }
+    std::lock_guard<std::mutex> lk(g_scan_mx);
+    LogPickCache& c = g_log_pick[guid];
+    c.at_ms = c.used_ms = now_ms;
+    c.sig = sig;
+    c.best = best;
     }
     if (!best.ok) return;
     // The guide hands in this very quest: its spot (Polestar's, where players find the npc) over the raw spawn point.
@@ -1705,30 +1809,119 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
         && (p->GetHealthPct() < 55.f || (p->GetPowerType() == POWER_MANA && p->GetMaxPower(POWER_MANA) > 0 && p->GetPowerPct(POWER_MANA) < 35.f)))
         out.rest_first = true;
 
+    // Scoon 2026-12-13: the scans below run every ~2 s per bot, or at once when the goal quest or map changed, a cached target is no
+    // longer one (dead, gone, out of range, someone else's fight, its objective done) or the cached spawn point was searched
+    // (QuestSpawnSearched drops the cache). In between the last result is filled in again, at the target's current position.
+    uint64 const guid = p->GetGUID().GetCounter();
+    uint32 const now_ms = getMSTime();
+    uint32 const map_id = p->GetMapId();
+    auto creature_ok = [&](Creature const* c)
+    {
+        if (!c->IsAlive() || !c->IsInWorld() || c->IsInEvadeMode()) return false;
+        if (c->GetLevel() > p->GetLevel() + 3u) return false;
+        if (!p->IsValidAttackTarget(c)) return false;
+        if (Unit const* v = c->GetVictim(); v && v != p) return false;   // someone else's fight
+        return QuestWantsCreature(s, out.quest, c->GetEntry());
+    };
+    auto object_ok = [&](GameObject const* go)
+    {
+        if (!go->IsInWorld() || !go->isSpawned()) return false;
+        if (!IsQuestTargetObject(s, go->GetEntry()) && !std::binary_search(wanted_go.begin(), wanted_go.end(), go->GetEntry())) return false;
+        return go->ActivateToQuest(p);   // not lootable / usable for this character's quests right now
+    };
+    {
+        MobScanCache c;
+        bool have = false;
+        {
+            std::lock_guard<std::mutex> lk(g_scan_mx);
+            auto it = g_mob_scan.find(guid);
+            if (it != g_mob_scan.end()) { c = it->second; have = true; it->second.used_ms = now_ms; }
+        }
+        if (have && c.quest == out.quest && c.map == map_id && getMSTimeDiff(c.at_ms, now_ms) < kGuideScanMs)
+        {
+            bool ok = true;
+            Creature const* cc = nullptr;
+            GameObject const* cg = nullptr;
+            if (!c.qt_guid.IsEmpty())
+            {
+                cc = ObjectAccessor::GetCreature(*p, c.qt_guid);
+                ok = cc && cc->GetEntry() == c.qt_entry && p->GetExactDist2d(cc) <= 200.f && creature_ok(cc);
+            }
+            if (ok && !c.qo_guid.IsEmpty())
+            {
+                cg = p->GetMap()->GetGameObject(c.qo_guid);
+                ok = cg && cg->GetEntry() == c.qo_entry && p->GetExactDist2d(cg) <= 200.f && object_ok(cg);
+            }
+            if (ok)
+            {
+                if (cc)
+                {
+                    out.qt_guid = c.qt_guid; out.qt_entry = c.qt_entry;
+                    out.qt_x = cc->GetPositionX(); out.qt_y = cc->GetPositionY(); out.qt_z = cc->GetPositionZ();
+                }
+                if (cg)
+                {
+                    out.qo_guid = c.qo_guid; out.qo_entry = c.qo_entry;
+                    out.qo_x = cg->GetPositionX(); out.qo_y = cg->GetPositionY(); out.qo_z = cg->GetPositionZ();
+                }
+                if (!cc && !cg && c.qs_set)
+                {
+                    out.qs_set = true; out.qs_x = c.qs_x; out.qs_y = c.qs_y; out.qs_z = c.qs_z; out.qs_entry = c.qs_entry;
+                }
+                return;
+            }
+        }
+    }
+    // Stores what the scans picked (also "nothing") for the next ~2 s.
+    struct StoreOnExit
+    {
+        uint64 guid; uint32 now_ms, map; GuideView const& out;
+        ~StoreOnExit()
+        {
+            std::lock_guard<std::mutex> lk(g_scan_mx);
+            SweepScanCachesLocked(now_ms);
+            MobScanCache& c = g_mob_scan[guid];
+            c.at_ms = c.used_ms = now_ms;
+            c.quest = out.quest; c.map = map;
+            c.qt_guid = out.qt_guid; c.qt_entry = out.qt_entry;
+            c.qo_guid = out.qo_guid; c.qo_entry = out.qo_entry;
+            c.qs_set = out.qs_set; c.qs_x = out.qs_x; c.qs_y = out.qs_y; c.qs_z = out.qs_z; c.qs_entry = out.qs_entry;
+        }
+    } store_on_exit{ guid, now_ms, map_id, out };
+
     // 1. Live ones within 200 y, nearest first: a quest mob, and a usable quest object (box, herb, chest).
     {
         std::list<Creature*> found;
         Trinity::AllWorldObjectsInRange chk(p, 200.f);
         Trinity::CreatureListSearcher<Trinity::AllWorldObjectsInRange> searcher(p, found, chk);
         Cell::VisitAllObjects(p, searcher, 200.f);
-        Creature const* best = nullptr;
-        float bd = 0.f;
+        // Scoon 2026-12-13: pick the mob that pulls alone. Each idle hostile mob within 10 y of it costs 60 y of distance, and each
+        // level above the bot 15 y; one with 3+ around it is taken only when nothing else is in range.
+        // The pack count was O(n^2) over everything in 200 y (with IsHostileTo per pair). Now: the idle hostiles are listed once, the
+        // quest candidates sorted by distance + level cost (a lower bound of their score), and packs counted only until that bound
+        // can't beat the best so far. Same pick.
+        struct Cand { Creature const* c; float base; };
+        std::vector<Cand> cands;
+        std::vector<Creature const*> idle_hostile;
         for (Creature const* c : found)
         {
-            if (!c->IsAlive() || !c->IsInWorld() || c->IsInEvadeMode()) continue;
-            if (c->GetLevel() > p->GetLevel() + 3u) continue;
-            if (!p->IsValidAttackTarget(c)) continue;
-            if (Unit const* v = c->GetVictim(); v && v != p) continue;   // someone else's fight
-            if (!QuestWantsCreature(s, out.quest, c->GetEntry())) continue;
-            // Scoon 2026-12-13: pick the mob that pulls alone. Each idle hostile mob within 10 y of it costs 60 y of distance, and each
-            // level above the bot 15 y; one with 3+ around it is taken only when nothing else is in range.
+            if (c->IsAlive() && !c->IsInCombat() && c->IsHostileTo(p) && !c->IsCritter()) idle_hostile.push_back(c);
+            if (!creature_ok(c)) continue;
+            cands.push_back({ c, p->GetExactDist2d(c) + (c->GetLevel() > p->GetLevel() ? 15.f * (c->GetLevel() - p->GetLevel()) : 0.f) });
+        }
+        std::stable_sort(cands.begin(), cands.end(), [](Cand const& a, Cand const& b) { return a.base < b.base; });
+        Creature const* best = nullptr;
+        float bd = 0.f;
+        for (Cand const& cd : cands)
+        {
+            if (best && cd.base >= bd) break;
             uint32 pack = 0;
-            for (Creature const* o : found)
-                if (o != c && o->IsAlive() && !o->IsInCombat() && o->IsHostileTo(p) && !o->IsCritter() && o->GetExactDist2d(c) <= 10.f)
+            for (Creature const* o : idle_hostile)
+                if (o != cd.c && o->GetExactDist2dSq(cd.c) <= 10.f * 10.f)
                     ++pack;
-            float d = p->GetExactDist2d(c) + 60.f * pack + (c->GetLevel() > p->GetLevel() ? 15.f * (c->GetLevel() - p->GetLevel()) : 0.f);
+            float d = cd.base + 60.f * pack;
             if (pack >= 3) d += 1000.f;
-            if (!best || d < bd) { best = c; bd = d; }
+            if (!best || d < bd) { best = cd.c; bd = d; }
         }
         if (best)
         {
@@ -1746,9 +1939,7 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
         float bd = 0.f;
         for (GameObject const* go : found)
         {
-            if (!go->IsInWorld() || !go->isSpawned()) continue;
-            if (!IsQuestTargetObject(s, go->GetEntry()) && !std::binary_search(wanted_go.begin(), wanted_go.end(), go->GetEntry())) continue;
-            if (!go->ActivateToQuest(p)) continue;   // not lootable / usable for this character's quests right now
+            if (!object_ok(go)) continue;
             float const d = p->GetExactDist2dSq(go);
             if (!best || d < bd) { best = go; bd = d; }
         }
@@ -1762,7 +1953,6 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
     if (!out.qt_guid.IsEmpty() || !out.qo_guid.IsEmpty()) return;
 
     // 2. The nearest spawn point of a wanted creature or object on this map not searched lately (where Questie would pin it).
-    uint64 const guid = p->GetGUID().GetCounter();
     uint32 const now = uint32(GameTime::GetGameTime());
     std::lock_guard<std::mutex> lk(g_spawn_mx);
     float sd = 0.f;
@@ -1770,7 +1960,7 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
     {
         for (auto const& sp : spawns)
         {
-            if (uint32(sp[0]) != p->GetMapId() || !SpawnPhaseOk(p, sp)) continue;
+            if (uint32(sp[0]) != map_id || !SpawnPhaseOk(p, sp)) continue;
             if (Searched(guid, sp[1], sp[2], now)) continue;
             float const d = p->GetExactDist2dSq(sp[1], sp[2]);
             if (d > 1500.f * 1500.f) continue;   // the other end of the continent is not this goal's camp
@@ -1779,6 +1969,32 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out)
     };
     for (uint32 e : wanted) consider(SpawnsOf(e), e);
     for (uint32 e : wanted_go) consider(GoSpawnsOf(e), e);
+}
+
+// Scoon 2026-12-13: guide cost per snapshot (BuildView, LogPick, FindQuestMobs), logged at most once a minute per bot with the
+// worst of the minute.
+void NotePerf(Player const* p, uint32 view_us, uint32 log_us, uint32 mobs_us)
+{
+    if (!p) return;
+    uint64 const guid = p->GetGUID().GetCounter();
+    uint32 const now_ms = getMSTime();
+    uint32 n = 0, mv = 0, ml = 0, mm = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_scan_mx);
+        PerfNote& pn = g_perf_note[guid];
+        if (!pn.at_ms) pn.at_ms = now_ms;
+        pn.used_ms = now_ms;
+        ++pn.n;
+        pn.max_view = std::max(pn.max_view, view_us);
+        pn.max_log = std::max(pn.max_log, log_us);
+        pn.max_mobs = std::max(pn.max_mobs, mobs_us);
+        if (getMSTimeDiff(pn.at_ms, now_ms) < 60 * IN_MILLISECONDS) return;
+        n = pn.n; mv = pn.max_view; ml = pn.max_log; mm = pn.max_mobs;
+        pn = PerfNote{};
+        pn.at_ms = pn.used_ms = now_ms;
+    }
+    TC_LOG_INFO("playerbot.v2", "[guide_perf] {} view {}us log {}us mobs {}us (worst of {} builds in the last minute: view {}us log {}us mobs {}us)",
+                p->GetName(), view_us, log_us, mobs_us, n, mv, ml, mm);
 }
 
 bool IsQuestTargetObject(BotSnapshot const& s, uint32 go_entry)

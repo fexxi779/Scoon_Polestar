@@ -37,6 +37,8 @@ void FindQuestMobs(Player const* p, BotSnapshot const& s, GuideView& out);
 void LogPick(Player const* p, BotSnapshot const& s, GuideView& out);
 void LogGaveUp(uint64 guid, uint32 quest);   // a log-mode quest given up (no mob for 3 min, nobody at the turn-in): 20 min off
 void QuestSpawnSearched(uint64 guid, float x, float y);
+// Scoon 2026-12-13: guide cost of one snapshot (microseconds); logs `[guide_perf]` at most once a minute per bot. Any thread.
+void NotePerf(Player const* p, uint32 view_us, uint32 log_us, uint32 mobs_us);
 
 // Bot-logic side: a goal the follower did (trainer visit, hearth bind, flight) counts as done.
 void MarkGoalDone(uint64 guid, uint32 gen, uint16 step, uint8 goal);

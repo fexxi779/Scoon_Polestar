@@ -111,6 +111,7 @@
 #include "BotItemScorer.h"   // ClassMayWear: no need roll on another class's tier piece
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -6501,9 +6502,19 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
     {
         // Polestar guide follower (Scoon's Polestar patch): the guide's current step, before the picker and the offer scan
         // read it. Inactive (reset) for every character without `.playerbot self guide on`.
+        // Scoon 2026-12-13: timed; `[guide_perf]` once a minute per bot with a guide on.
+        auto const guide_t0 = std::chrono::steady_clock::now();
         ::Playerbot::Guide::BuildView(p, snap->guide);
+        auto const guide_t1 = std::chrono::steady_clock::now();
         ::Playerbot::Guide::LogPick(p, *snap, snap->guide);          // Scoon 2026-12-13: the quest log drives
+        auto const guide_t2 = std::chrono::steady_clock::now();
         ::Playerbot::Guide::FindQuestMobs(p, *snap, snap->guide);   // Scoon 2026-12-13: 200 y scan, then spawn points
+        if (snap->guide.active)
+        {
+            auto const guide_t3 = std::chrono::steady_clock::now();
+            auto us = [](auto a, auto b) { return uint32(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count()); };
+            ::Playerbot::Guide::NotePerf(p, us(guide_t0, guide_t1), us(guide_t1, guide_t2), us(guide_t2, guide_t3));
+        }
         GuideView const& guide_view = snap->guide;
         bool best_same_map_guide = false;   // the chosen same-map objective is one of the guide's focus quests
         // bot_ai is the build-target's pre-resolved bot logic (function parameter).
